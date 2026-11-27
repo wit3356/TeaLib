@@ -1,0 +1,59 @@
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace CustomEwarComponent
+{
+    /// <summary>
+    /// Display-only helper added at runtime to a jamming effect on players' machines.
+    /// Recolours the tactical-map area with a MaterialPropertyBlock (the material is untouched)
+    /// and clears the override when the effect is returned to the pool, so the next jammer that
+    /// reuses the effect - including vanilla ones - gets its normal colour.
+    /// Added once per pooled effect and kept; never added in a prefab.
+    /// </summary>
+    public class JammerMapTint : MonoBehaviour
+    {
+        // "EffectColor" in the game's "Shader Graphs/Jamming_Area" shader.
+        private static readonly int ColorId = Shader.PropertyToID("Color_67F96457");
+
+        private Renderer[] _renderers;
+        private MaterialPropertyBlock _block;
+
+        public void Apply(Color color)
+        {
+            if (_renderers == null)
+            {
+                var found = new List<Renderer>();
+                foreach (Renderer r in GetComponentsInChildren<Renderer>(true))
+                {
+                    if (r.sharedMaterial != null && r.sharedMaterial.HasProperty(ColorId))
+                        found.Add(r);
+                }
+                _renderers = found.ToArray();
+            }
+
+            if (_block == null)
+                _block = new MaterialPropertyBlock();
+
+            foreach (Renderer r in _renderers)
+            {
+                if (r == null)
+                    continue;
+                r.GetPropertyBlock(_block);
+                _block.SetColor(ColorId, color);
+                r.SetPropertyBlock(_block);
+            }
+        }
+
+        // The effect was returned to the pool.
+        private void OnDisable()
+        {
+            if (_renderers == null)
+                return;
+            foreach (Renderer r in _renderers)
+            {
+                if (r != null)
+                    r.SetPropertyBlock(null);
+            }
+        }
+    }
+}

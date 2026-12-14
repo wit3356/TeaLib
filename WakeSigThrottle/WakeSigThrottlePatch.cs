@@ -9,24 +9,32 @@ using Utility;
 namespace ThrottleWakeSignature
 {
     /// <summary>
-    /// For ships whose hull has a WakeSigThrottle component, applies a wake signature
-    /// modifier for every throttle setting, not just Flank.
+    /// For ships whose hull has a WakeSigThrottle component, replaces vanilla's Flank-only wake
+    /// modifier with ONE modifier of our own that covers every throttle setting (Flank included)
+    /// and fades its percentage over time towards the new target.
     ///
-    /// How it fits with vanilla:
-    ///  - Flank still uses vanilla's own _flankWakeModifier; we only change its value.
-    ///    The original method keeps adding and removing it as before.
-    ///  - Every other throttle uses our own modifier source per ship, so the original
-    ///    method's RemoveModifier(_flankWakeModifier) can't remove it.
-    ///  - The original method still runs afterwards and fires OnSignatureSizeChanged,
-    ///    so the UI and sensors refresh.
+    /// Because the stat modifier itself fades, everything stays consistent:
+    ///   - the hover tooltip shows the current, fading percentage (e.g. +33% -> +20% -> ... -> -50%),
+    ///   - TrailingPassiveSignature.Strength (vanilla code, untouched) reads the same live stat,
+    ///   - passive missile seekers and craft sensors see that same value.
+    ///
+    /// Vanilla hulls: the prefix returns true immediately and vanilla runs as before.
+    /// Our hulls: the prefix does the work and returns false, so vanilla's Flank modifier is never
+    /// added for them (our modifier carries the Flank value instead).
+    ///
+    /// The fade is ticked from TrailingPassiveSignature.FixedUpdate (see WakeSigThrottleTickPatch).
     /// </summary>
     [HarmonyPatch(typeof(ShipController), "UpdateFlankWakeModifier")]
     internal static class WakeSigThrottlePatch
     {
         // Set to false once everything works.
-        private const bool DebugLog = true;
+        internal const bool DebugLog = true;
 
-        private const string WakeStat = "hull-sigpower-wake";
+        internal const string WakeStat = "hull-sigpower-wake";
+
+        // How often (seconds) the fading modifier is re-applied while a fade is running.
+        // Smaller = smoother tooltip, more stat recalculations. 0.25s is plenty.
+        internal const float UpdateInterval = 0.25f;
 
         private static readonly AccessTools.FieldRef<ShipController, FreeModifierSource> FlankMod =
             AccessTools.FieldRefAccess<ShipController, FreeModifierSource>("_flankWakeModifier");
@@ -37,79 +45,60 @@ namespace ThrottleWakeSignature
         private static readonly AccessTools.FieldRef<ShipController, TrailingPassiveSignature> WakeSig =
             AccessTools.FieldRefAccess<ShipController, TrailingPassiveSignature>("_wake");
 
-        private class State
+        // Backing field of the OnSignatureSizeChanged event, so we can raise it ourselves
+        // (vanilla raises it at the end of UpdateFlankWakeModifier, which we skip for our hulls).
+        private static readonly AccessTools.FieldRef<ShipController, ShipController.GenericShipChanged> SigChangedEvent =
+            AccessTools.FieldRefAccess<ShipController, ShipController.GenericShipChanged>("OnSignatureSizeChanged");
+
+        internal class State
         {
-            public WakeSigThrottle Override;   // null -> vanilla hull, do nothing
-            public FreeModifierSource ThrottleSource;
+            public ShipController Controller;
+            public BaseHull Hull;
+            public WakeSigThrottle Settings;      // null -> vanilla hull
+            public FreeModifierSource Source;     // our single wake modifier
+
+            public float Applied;                 // percentage currently on the stat
+            public float From;                    // fade start percentage
+            public float To;                      // fade target percentage
+            public float Start;                   // fade start time
+            public float Duration;                // fade length (0 = instant)
+            public float LastApplyTime;
+
+            public bool Fading => !Mathf.Approximately(Applied, To);
+
+            public float ValueAt(float now)
+            {
+                return Duration <= 0f ? To : Mathf.Lerp(From, To, (now - Start) / Duration);
+            }
         }
 
         private static readonly ConditionalWeakTable<ShipController, State> States =
             new ConditionalWeakTable<ShipController, State>();
 
-        private static void Log(string msg)
+        // Lets the FixedUpdate tick find the state from the wake signature.
+        private static readonly ConditionalWeakTable<TrailingPassiveSignature, State> ByWake =
+            new ConditionalWeakTable<TrailingPassiveSignature, State>();
+
+        internal static void Log(string msg)
         {
             if (DebugLog) Debug.Log("[WakeSigThrottle] " + msg);
         }
 
-        private static void Prefix(ShipController __instance)
+        // Lets the stats display find the live state from the hull (in battle).
+        private static readonly ConditionalWeakTable<BaseHull, State> ByHull =
+            new ConditionalWeakTable<BaseHull, State>();
+
+        internal static bool TryGetByWake(TrailingPassiveSignature wake, out State state)
         {
-            MovementSpeed throttle = Throttle(__instance);
-            BaseHull hull = __instance.Ship?.Hull;
-            Log($"Prefix called. Throttle={throttle}, hull={(hull != null ? hull.ClassName : "NULL")}");
-
-            if (hull == null)
-                return; // hull not set yet; try again on the next throttle change
-
-            if (!States.TryGetValue(__instance, out State state))
-            {
-                state = new State { Override = hull.GetComponent<WakeSigThrottle>() };
-                Log($"First call for {hull.ClassName} ({hull.SaveKey}). WakeSigThrottle found: {state.Override != null}");
-
-                if (state.Override != null)
-                {
-                    // Register this ship's wake for smoothing BEFORE any modifier changes,
-                    // so the smoothing starts from the current (unchanged) strength.
-                    WakeSigThrottleSmoothing.Register(WakeSig(__instance), state.Override);
-
-                    string label = string.IsNullOrEmpty(state.Override.ModifierLabel)
-                        ? "$SHIPSTAT_MOD_FLANKSPEED"
-                        : state.Override.ModifierLabel;
-                    state.ThrottleSource = new FreeModifierSource(label, new StatModifier(WakeStat, 0f, 0f));
-
-                    // Set Flank to our value. Remove first in case it's already applied;
-                    // the original method re-adds it right after this if we're at Flank.
-                    FreeModifierSource flank = FlankMod(__instance);
-                    hull.StatSigpowerWake.RemoveModifier(flank);
-                    flank.Modifier = new StatModifier(WakeStat, 0f, state.Override.Flank);
-                }
-                States.Add(__instance, state);
-            }
-
-            if (state.Override == null)
-                return; // vanilla hull
-
-            float before = hull.StatSigpowerWake.Value;
-
-            // Non-Flank throttles: always remove, then add again with the current value if non-zero.
-            hull.StatSigpowerWake.RemoveModifier(state.ThrottleSource);
-
-            if (throttle == MovementSpeed.Flank)
-            {
-                Log($"Flank: our throttle modifier removed, vanilla code adds Flank modifier ({state.Override.Flank}).");
-                return;
-            }
-
-            float value = GetValue(state.Override, throttle);
-            if (value != 0f)
-            {
-                state.ThrottleSource.Modifier = new StatModifier(WakeStat, 0f, value);
-                hull.StatSigpowerWake.AddModifier(state.ThrottleSource, state.ThrottleSource.Modifier);
-            }
-
-            Log($"{throttle}: modifier {value}. Wake stat {before} -> {hull.StatSigpowerWake.Value}");
+            return ByWake.TryGetValue(wake, out state);
         }
 
-        private static float GetValue(WakeSigThrottle o, MovementSpeed throttle)
+        internal static bool TryGetByHull(BaseHull hull, out State state)
+        {
+            return ByHull.TryGetValue(hull, out state);
+        }
+
+        internal static float GetValue(WakeSigThrottle o, MovementSpeed throttle)
         {
             switch (throttle)
             {
@@ -117,8 +106,144 @@ namespace ThrottleWakeSignature
                 case MovementSpeed.OneThird:       return o.OneThird;
                 case MovementSpeed.TwoThirds:      return o.TwoThirds;
                 case MovementSpeed.Full:           return o.Full;
+                case MovementSpeed.Flank:          return o.Flank;
                 default:                           return 0f;
             }
+        }
+
+        /// <summary>
+        /// Creates the per-ship state once. For our hulls it also applies the CURRENT throttle's
+        /// value immediately (no fade), so the wake is right from spawn, not only after the first
+        /// throttle change. Called from the prefix and from the first wake FixedUpdate
+        /// (via WakeSigThrottleSpoolUp.TryGet), whichever comes first.
+        /// Returns null if the ship isn't set up yet.
+        /// </summary>
+        internal static State GetOrCreate(ShipController controller)
+        {
+            if (States.TryGetValue(controller, out State state))
+                return state;
+
+            BaseHull hull = controller.Ship?.Hull;
+            if (hull == null)
+                return null; // not ready yet; try again later
+
+            state = new State
+            {
+                Controller = controller,
+                Hull = hull,
+                Settings = hull.GetComponent<WakeSigThrottle>()
+            };
+            Log($"Init {hull.ClassName} ({hull.SaveKey}). WakeSigThrottle found: {state.Settings != null}");
+
+            if (state.Settings != null)
+            {
+                string label = string.IsNullOrEmpty(state.Settings.ModifierLabel)
+                    ? "$SHIPSTAT_MOD_FLANKSPEED"
+                    : state.Settings.ModifierLabel;
+                state.Source = new FreeModifierSource(label, new StatModifier(WakeStat, 0f, 0f));
+
+                // Our modifier replaces vanilla's Flank modifier on this hull.
+                hull.StatSigpowerWake.RemoveModifier(FlankMod(controller));
+
+                TrailingPassiveSignature wake = WakeSig(controller);
+                if (wake != null)
+                    ByWake.Add(wake, state);
+                ByHull.Add(hull, state);
+
+                // Apply the current throttle's value right away, without fading.
+                float now = Time.time;
+                float target = GetValue(state.Settings, Throttle(controller));
+                state.Applied = 0f;
+                state.From = state.To = target;
+                state.Start = state.LastApplyTime = now;
+                state.Duration = 0f;
+                Apply(state, now);
+            }
+            States.Add(controller, state);
+            return state;
+        }
+
+        private static bool Prefix(ShipController __instance)
+        {
+            MovementSpeed throttle = Throttle(__instance);
+            State state = GetOrCreate(__instance);
+
+            if (state == null)
+                return true; // hull not set yet; let vanilla handle this call
+            if (state.Settings == null)
+                return true; // vanilla hull -> run vanilla
+
+            float now = Time.time;
+            float target = GetValue(state.Settings, throttle);
+
+            // Same target as already applied/fading to (e.g. SetThrottle called again with the same
+            // value, or GetOrCreate just applied it): don't restart the fade, just keep vanilla off.
+            if (Mathf.Approximately(target, state.To))
+                return false;
+
+            // Start a fade from wherever we are now to the new throttle's value.
+            float current = state.ValueAt(now);
+
+            state.From = current;
+            state.To = target;
+            state.Start = now;
+            state.Duration = target < current ? state.Settings.DecayTime : state.Settings.RiseTime;
+
+            Log($"{throttle}: fading wake modifier {current:+0.##;-0.##;0} -> {target:+0.##;-0.##;0} over {state.Duration}s");
+
+            Apply(state, now); // applies immediately (instant if Duration is 0)
+            return false;      // skip vanilla for our hulls
+        }
+
+        /// <summary>Puts the current fade value on the stat and notifies listeners.</summary>
+        internal static void Apply(State state, float now)
+        {
+            float value = state.ValueAt(now);
+            if ((now - state.Start) >= state.Duration)
+                value = state.To; // snap exactly to the target at the end
+
+            state.LastApplyTime = now;
+            if (Mathf.Approximately(value, state.Applied))
+                return; // nothing visible changed
+
+            StatValue stat = state.Hull.StatSigpowerWake;
+            if (Mathf.Approximately(value, 0f))
+            {
+                stat.RemoveModifier(state.Source);
+            }
+            else
+            {
+                // AddModifier replaces the existing entry for the same source (one recalculation).
+                state.Source.Modifier = new StatModifier(WakeStat, 0f, value);
+                stat.AddModifier(state.Source, state.Source.Modifier);
+            }
+            state.Applied = value;
+
+            SigChangedEvent(state.Controller)?.Invoke(state.Controller);
+        }
+
+    }
+
+    /// <summary>
+    /// Advances running fades. Piggybacks on TrailingPassiveSignature.FixedUpdate, which every
+    /// ship's wake already runs; wakes that aren't ours return immediately.
+    /// </summary>
+    [HarmonyPatch(typeof(TrailingPassiveSignature), "FixedUpdate")]
+    internal static class WakeSigThrottleTickPatch
+    {
+        private static void Postfix(TrailingPassiveSignature __instance)
+        {
+            if (!WakeSigThrottlePatch.TryGetByWake(__instance, out WakeSigThrottlePatch.State state))
+                return;
+            if (!state.Fading)
+                return;
+
+            float now = Time.time;
+            bool finished = (now - state.Start) >= state.Duration;
+            if (!finished && now - state.LastApplyTime < WakeSigThrottlePatch.UpdateInterval)
+                return;
+
+            WakeSigThrottlePatch.Apply(state, now);
         }
     }
 }

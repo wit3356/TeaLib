@@ -64,6 +64,7 @@ namespace MultiLock.Client
             public ushort Track;
             public string After;    // text after the track number
             public float Time;
+            public int Id;          // unique per report, so a replaced line changes the signature
         }
 
         private readonly List<Line> _lines = new List<Line>();
@@ -73,7 +74,16 @@ namespace MultiLock.Client
         private ShipInfoBar _infoBar;
         private RectTransform _anchor;
         private string _hoveredLink;
+        private int _hoveredIndex = -1;
         private string _lastBuilt;
+
+        // Allocation-free per frame: corners buffer and string builder are reused; the rich text is rebuilt only
+        // when what it shows changes (line set, alpha step, hover, age label), checked through a cheap signature.
+        private readonly Vector3[] _corners = new Vector3[4];
+        private readonly StringBuilder _sb = new StringBuilder(512);
+        private int _lastSignature = int.MinValue;
+        private float _textWidth;
+        private static int _nextLineId;
         private float _hoverRef = float.MinValue; // last time the mouse was over the box (restarts hold + fade)
         private ShipController _lastClickedShip;
         private float _lastShipClickTime = float.MinValue;
@@ -94,6 +104,7 @@ namespace MultiLock.Client
                 Track = trackId.ID,
                 After = after,
                 Time = Time.unscaledTime,
+                Id = ++_nextLineId,
             });
             while (box._lines.Count > MaxLines)
                 box._lines.RemoveAt(0);
@@ -154,7 +165,9 @@ namespace MultiLock.Client
             _text = gameObject.AddComponent<TextMeshProUGUI>();
             _text.richText = true;
             _text.alignment = TextAlignmentOptions.BottomLeft;
-            _text.enableWordWrapping = true;
+            // One line per report, whatever the action bar's width (UI mods may make it narrow).
+            // The box rectangle is widened to the text in Place(), so hover and clicks cover the whole line.
+            _text.enableWordWrapping = false;
             _text.overflowMode = TextOverflowModes.Overflow;
             _text.raycastTarget = false;
 
@@ -191,9 +204,12 @@ namespace MultiLock.Client
                 {
                     _text.text = "";
                     _lastBuilt = "";
+                    _textWidth = 0f;
                 }
+                _lastSignature = int.MinValue;
                 _text.raycastTarget = false;
                 _hoveredLink = null;
+                _hoveredIndex = -1;
                 return;
             }
 
@@ -217,15 +233,28 @@ namespace MultiLock.Client
             // Only catch the mouse while something is visible.
             _text.raycastTarget = anyVisible;
             if (anyVisible)
-                HandleMouse(cam);
-            else
-                _hoveredLink = null;
-
-            string built = anyVisible ? Build(now) : "";
-            if (built != _lastBuilt)
             {
-                _text.text = built;
-                _lastBuilt = built;
+                HandleMouse(cam);
+            }
+            else
+            {
+                _hoveredLink = null;
+                _hoveredIndex = -1;
+            }
+
+            // Rebuild the text only when what it shows changed (no string work while lines just sit there).
+            int signature = anyVisible ? Signature(now) : 0;
+            if (signature != _lastSignature)
+            {
+                _lastSignature = signature;
+                string built = anyVisible ? Build(now) : "";
+                if (built != _lastBuilt)
+                {
+                    _text.text = built;
+                    _lastBuilt = built;
+                    // Width of the text (no wrapping), measured once per change; the rectangle (hover + clicks) covers it.
+                    _textWidth = built.Length == 0 ? 0f : _text.preferredWidth + 8f;
+                }
             }
         }
 
@@ -238,16 +267,18 @@ namespace MultiLock.Client
             float lineHeight = _text.fontSize * LineSpacing;
             float height = lineHeight * _lines.Count;
 
+            float textWidth = _textWidth;
+
             if (_anchor != null)
             {
                 // Top edge of the action bar, in world space (already includes resolution and UI scale).
-                var corners = new Vector3[4];
+                Vector3[] corners = _corners;
                 _anchor.GetWorldCorners(corners); // 0 bottom-left, 1 top-left, 2 top-right, 3 bottom-right
                 float width = (corners[2] - corners[1]).magnitude / scale;
                 Vector3 up = _anchor.up;
                 transform.position = corners[1] + up * (4f * scale);
                 transform.rotation = _anchor.rotation;
-                _rect.sizeDelta = new Vector2(Mathf.Max(width, 300f), height);
+                _rect.sizeDelta = new Vector2(Mathf.Max(width, 300f, textWidth), height);
             }
             else
             {
@@ -268,7 +299,7 @@ namespace MultiLock.Client
                 {
                     transform.position = screen;
                 }
-                _rect.sizeDelta = new Vector2(Screen.width * 0.28f / scale, height);
+                _rect.sizeDelta = new Vector2(Mathf.Max(Screen.width * 0.28f / scale, textWidth), height);
             }
         }
 
@@ -278,10 +309,17 @@ namespace MultiLock.Client
             if (index < 0 || index >= _text.textInfo.linkCount)
             {
                 _hoveredLink = null;
+                _hoveredIndex = -1;
                 return;
             }
 
-            _hoveredLink = _text.textInfo.linkInfo[index].GetLinkID();
+            // GetLinkID allocates a string: only when the hovered link changes. Link order in the text is fixed
+            // (s0, t0, s1, t1, ...), so an index always maps to the same ID.
+            if (index != _hoveredIndex || _hoveredLink == null)
+            {
+                _hoveredIndex = index;
+                _hoveredLink = _text.textInfo.linkInfo[index].GetLinkID();
+            }
             // React on mouse UP, in LateUpdate: runs after the game's own click handling of this frame
             // (which selects whatever is hovered in the world on mouse up), so our selection is the last word.
             if (!Input.GetMouseButtonUp(0) || string.IsNullOrEmpty(_hoveredLink) || _hoveredLink.Length < 2)
@@ -346,9 +384,42 @@ namespace MultiLock.Client
             }
         }
 
+        /// <summary>Cheap hash of everything Build() shows: lines, alpha steps, hover, age labels.</summary>
+        private int Signature(float now)
+        {
+            unchecked
+            {
+                int h = 17;
+                h = h * 31 + _lines.Count;
+                h = h * 31 + (_hoveredLink != null ? _hoveredLink.GetHashCode() : 0);
+                for (int i = 0; i < _lines.Count; i++)
+                {
+                    Line l = _lines[i];
+                    float age = now - l.Time;
+                    bool old = age > HoldTime + FadeTime;
+                    float alpha = Alpha(l, now) * (old ? OldBrightness : 1f);
+                    h = h * 31 + l.Id;
+                    h = h * 31 + (int)(alpha * 255f);
+                    h = h * 31 + (old ? AgeKey(age) : -1);
+                }
+                return h;
+            }
+        }
+
+        /// <summary>Changes exactly when the FormatAge label changes.</summary>
+        private static int AgeKey(float seconds)
+        {
+            if (seconds < 60f)
+                return (int)seconds;
+            if (seconds < 3600f)
+                return 1000 + (int)(seconds / 60f);
+            return 100000 + (int)(seconds / 3600f);
+        }
+
         private string Build(float now)
         {
-            var sb = new StringBuilder();
+            StringBuilder sb = _sb;
+            sb.Clear();
             for (int i = 0; i < _lines.Count; i++)
             {
                 Line l = _lines[i];

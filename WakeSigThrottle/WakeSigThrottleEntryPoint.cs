@@ -15,6 +15,7 @@ namespace ThrottleWakeSignature
 
         public void PreLoad()
         {
+            WakeSigThrottleVersion.Report();
             Debug.Log("[WakeSigThrottle] Entry point PreLoad called, applying Harmony patches...");
             try
             {

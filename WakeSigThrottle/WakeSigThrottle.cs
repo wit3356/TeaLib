@@ -26,17 +26,21 @@ namespace ThrottleWakeSignature
         [Tooltip("Full speed")]
         public float Full = 0f;
 
-        [Tooltip("Flank speed. Vanilla is 0.33 (+33%).")]
+        [Tooltip("Flank speed. Vanilla is 0.33 (+33%). On this hull it replaces vanilla's Flank modifier.")]
         public float Flank = 0.33f;
 
-        [Tooltip("Optional label shown in the stat breakdown for the non-Flank modifiers.")]
+        [Tooltip("Label of the wake modifier in the stat breakdown (all throttle settings use this one modifier). Empty = vanilla 'Flank Speed' label.")]
         public string ModifierLabel = "Throttle";
 
-        [Header("Smoothing (this hull only)")]
-        [Tooltip("Seconds for the wake strength to drop to a new, lower value (e.g. leaving Flank, going to FQ). 0 = instant (vanilla behaviour).")]
+        [Header("Fading (this hull only)")]
+        [Tooltip("Seconds for the modifier to fade to a new, lower value (e.g. leaving Flank, going to FQ). 0 = instant (vanilla behaviour). The tooltip shows the fading percentage.")]
         public float DecayTime = 15f;
 
-        [Tooltip("Seconds for the wake strength to rise to a new, higher value (e.g. entering Flank). 0 = instant (vanilla behaviour).")]
+        [Tooltip("Seconds for the modifier to fade to a new, higher value (e.g. entering Flank). 0 = instant (vanilla behaviour).")]
         public float RiseTime = 0f;
+
+        [Header("Spool-up (this hull only)")]
+        [Tooltip("Seconds for the wake to build up from its current level (0 when cold) to full strength after forward thrust starts. 0 = instant (vanilla behaviour). The vanilla fade-out when thrust stops is kept.")]
+        public float SpoolUpTime = 10f;
     }
 }

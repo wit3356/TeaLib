@@ -76,7 +76,25 @@ namespace MultiLock
                    + "  key = drop oldest lock | Shift+key = drop all | Ctrl+key = radar off + drop all (jammers stay on)\n"
                    + "  multilock_key              show key\n"
                    + "  multilock_key F1           set key (Unity key name: F7, BackQuote, Backslash, Keypad5...)\n"
-                   + "  multilock_key reset        back to cfg / default";
+                   + "  multilock_key reset        back to cfg / default\n"
+                   + "RADAR-OFF KEY (now: " + Settings.DescribeRadarKey() + ") = same as Ctrl+key, on its own key\n"
+                   + "  multilock_key_radar        show\n"
+                   + "  multilock_key_radar F8     set key | off = disable | reset = back to cfg / default (F3)";
+        }
+
+        // multilock_key_radar            -> show
+        // multilock_key_radar F8/off/reset
+        [QFSW.QC.Command("multilock_key_radar")]
+        public static string ShowRadarKey()
+        {
+            return $"MultiLock radar-off key: {Settings.DescribeRadarKey()} (from {Settings.RadarKeySource}). Same as Ctrl+{Settings.DropOldestKey}: radar off + drop all locks.";
+        }
+
+        [QFSW.QC.Command("multilock_key_radar")]
+        public static string SetRadarKey(string key)
+        {
+            Settings.SetPlayerRadarKey(key, out string message);
+            return message;
         }
 
         private static string HelpLines()

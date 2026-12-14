@@ -8,12 +8,12 @@ namespace MultiLock
     /// Hotkey and debug settings. Key priority:
     ///   1. PlayerPrefs (set with the console command, survives Workshop updates)
     ///   2. MultiLock.cfg next to the DLL (shipped default)
-    ///   3. Built-in default (BackQuote)
+    ///   3. Built-in default (F1)
     /// Client-only: the key never affects the server or other players.
     /// </summary>
     public static class Settings
     {
-        public const KeyCode DefaultKey = KeyCode.BackQuote;
+        public const KeyCode DefaultKey = KeyCode.F1;
         public const string CfgFileName = "MultiLock.cfg";
         private const string PrefsKey = "MultiLock.DropOldestKey";
 
@@ -21,6 +21,13 @@ namespace MultiLock
 
         public static KeyCode DropOldestKey { get; private set; } = DefaultKey;
         public static string KeySource { get; private set; } = "default";
+
+        // Separate key for "radar off + drop all locks" (same as Ctrl + DropOldestKey). KeyCode.None = off.
+        public const KeyCode DefaultRadarKey = KeyCode.F3;
+        private const string PrefsRadarKey = "MultiLock.RadarOffKey";
+        private static KeyCode? _cfgRadarKey;
+        public static KeyCode RadarOffKey { get; private set; } = DefaultRadarKey;
+        public static string RadarKeySource { get; private set; } = "default";
         public static bool Verbose { get; private set; }
 
         /// <summary>Debug: the host uses the remote-client lock list for the hotkey (tests the client path in single player).</summary>
@@ -69,11 +76,12 @@ namespace MultiLock
         {
             ReadCfg();
             Resolve();
+            ResolveRadarKey();
             ResolveLines();
             ResolveReports();
             MLLog.Info($"Lock reports: {DescribeReports()} (from {ReportsSource}).");
             MLLog.Info($"Lock lines: {DescribeLines()} (from {LineSource}).");
-            MLLog.Info($"Drop-oldest key: {DropOldestKey} (from {KeySource}), Shift+key drops all, Ctrl+key radar off + drops all. Verbose={Verbose}");
+            MLLog.Info($"Drop-oldest key: {DropOldestKey} (from {KeySource}), Shift+key drops all, Ctrl+key radar off + drops all. Radar-off key: {DescribeRadarKey()} (from {RadarKeySource}). Verbose={Verbose}");
             if (ForceClientHotkeyPath)
                 MLLog.Warn("DEBUG: ForceClientHotkeyPath=true - the host uses the remote-client lock list for the hotkey. Turn off for release.");
         }
@@ -81,6 +89,7 @@ namespace MultiLock
         private static void ReadCfg()
         {
             _cfgKey = null;
+            _cfgRadarKey = null;
             _cfgLineOpacity = null;
             _cfgLineColor = null;
             _cfgReports = null;
@@ -123,6 +132,15 @@ namespace MultiLock
                             _cfgKey = parsed;
                         else
                             MLLog.Warn($"Invalid DropOldestKey '{value}' in {CfgFileName}, ignoring.");
+                    }
+                    else if (key.Equals("RadarOffKey", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (IsOffWord(value))
+                            _cfgRadarKey = KeyCode.None;
+                        else if (TryParseKey(value, out KeyCode parsed))
+                            _cfgRadarKey = parsed;
+                        else
+                            MLLog.Warn($"Invalid RadarOffKey '{value}' in {CfgFileName} (use a key name, or leave empty for off), ignoring.");
                     }
                     else if (key.Equals("Verbose", StringComparison.OrdinalIgnoreCase))
                     {
@@ -573,6 +591,68 @@ namespace MultiLock
             PlayerPrefs.Save();
             Resolve();
             message = $"Drop-oldest key set to {DropOldestKey}.";
+            return true;
+        }
+
+        // ---- Radar-off key ----
+
+        private static bool IsOffWord(string text)
+        {
+            string t = text?.Trim() ?? "";
+            return t.Length == 0
+                   || t.Equals("off", StringComparison.OrdinalIgnoreCase)
+                   || t.Equals("none", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static string DescribeRadarKey() => RadarOffKey == KeyCode.None ? "off" : RadarOffKey.ToString();
+
+        private static void ResolveRadarKey()
+        {
+            string pref = PlayerPrefs.GetString(PrefsRadarKey, "");
+            if (pref == "off")
+            {
+                RadarOffKey = KeyCode.None;
+                RadarKeySource = "player setting";
+                return;
+            }
+            if (!string.IsNullOrEmpty(pref) && TryParseKey(pref, out KeyCode prefKey))
+            {
+                RadarOffKey = prefKey;
+                RadarKeySource = "player setting";
+                return;
+            }
+
+            RadarOffKey = _cfgRadarKey ?? DefaultRadarKey;
+            RadarKeySource = _cfgRadarKey.HasValue ? CfgFileName : "default";
+        }
+
+        /// <summary>Key name, "off" or "reset".</summary>
+        public static bool SetPlayerRadarKey(string text, out string message)
+        {
+            string t = text?.Trim() ?? "";
+            if (t.Equals("reset", StringComparison.OrdinalIgnoreCase))
+            {
+                PlayerPrefs.DeleteKey(PrefsRadarKey);
+            }
+            else if (IsOffWord(t))
+            {
+                PlayerPrefs.SetString(PrefsRadarKey, "off");
+            }
+            else if (TryParseKey(t, out KeyCode key))
+            {
+                PlayerPrefs.SetString(PrefsRadarKey, key.ToString());
+            }
+            else
+            {
+                message = $"'{text}' is not a valid Unity KeyCode name (examples: F8, Keypad0, Backslash), or use off / reset.";
+                return false;
+            }
+
+            PlayerPrefs.Save();
+            ResolveRadarKey();
+            message = $"Radar-off key: {DescribeRadarKey()} (from {RadarKeySource}).";
+            if (RadarOffKey != KeyCode.None && RadarOffKey == DropOldestKey)
+                message += " Warning: same as the drop-oldest key, so that key now only does radar off.";
             return true;
         }
 

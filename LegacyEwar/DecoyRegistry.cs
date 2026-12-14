@@ -46,6 +46,8 @@ namespace LegacyJammers
             if (effect == null || ship == null)
                 return;
 
+            // Also prune here: without a Scryer Mk II nobody calls CountActive, and the list is static (lives across matches).
+            Prune();
             Unregister(effect);
             _entries.Add(new Entry
             {
@@ -63,6 +65,8 @@ namespace LegacyJammers
             if (ship == null || duration <= 0f)
                 return;
 
+            // Also prune here: without a Scryer Mk II nobody calls CountActive, and the list is static (lives across matches).
+            Prune();
             _entries.Add(new Entry
             {
                 Effect = null,
@@ -146,6 +150,7 @@ namespace LegacyJammers
 
         // Drops entries whose effect or ship is gone, whose effect was returned to the pool,
         // or whose expected duration has passed. Also clears leftovers between matches.
+        // Runs on every register and count, so the list stays small even in matches without a Scryer Mk II.
         private static void Prune()
         {
             float now = Time.time;

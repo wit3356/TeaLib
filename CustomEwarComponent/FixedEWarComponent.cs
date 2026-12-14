@@ -17,7 +17,8 @@ using Utility;
  *       same as spinal guns / FixedActiveSensorComponent.
  *  - Show In EWar Tab = true -> WepType EWar -> EW tab. false -> WepType Fixed
  *    -> WEP tab. Ship turns in both cases.
- *  - One-time log warning if Aim From forward != component up (misaligned).
+ *  - One-time log warning per prefab if Aim From forward != component up, or
+ *    a muzzle forward != Aim From forward (misaligned).
  *  - Jammer only emits while the ship's nose is within "On Target Angle"
  *    of the aim point (base AimCheck -> ContinuousWeapon OnTarget/OffTarget).
  *  - Cone effect follows the muzzle (FollowingInstanceMuzzle), isOmni = false.
@@ -62,6 +63,8 @@ using Utility;
  *  - Effect Area Ratio,
  *    Radiated Power, Gain,
  *    Edge Falloff, Show LOB  copy from vanilla jammer, then tune.
+ *                            Edge Falloff is sent as 0 automatically when a
+ *                            muzzle uses Curved Area (and the patch is active).
  *  - Needs Tight PID ....... false (wide cone). true = spinal-gun precision.
  *  - Show In EWar Tab ...... true (EW tab). Untick to fall back to WEP tab
  *                            without a DLL rebuild (bundle rebuild only).
@@ -93,8 +96,9 @@ namespace CustomEwarComponent
 {
     /// <summary>
     /// Spinal / fixed cone jammer. Behaves like TurretedEWarComponent for jamming,
-    /// but has no turret: WepType = Fixed, so WeaponGroup (IFacingDriver) turns the
-    /// ship to face the target, exactly like spinal guns / FixedActiveSensorComponent.
+    /// but has no turret: IWeapon.FixedAiming = true, so WeaponGroup (IFacingDriver) turns
+    /// the ship to face the target, like spinal guns / FixedActiveSensorComponent.
+    /// WepType = EWar (EW tab) or Fixed (WEP tab) depending on Show In EWar Tab.
     /// Opt-in: only affects hulls/parts that use this component. No Harmony.
     /// </summary>
     public class FixedEWarComponent :
@@ -145,7 +149,12 @@ namespace CustomEwarComponent
 
         private Direction _facingDirection = Direction.Forward;
 
-        private static bool _loggedMisalignment;
+        // True when any muzzle is a HummingEWarFollowingMuzzle with Curved Area ticked.
+        private bool _hasCurvedMuzzle;
+
+        // One misalignment warning per prefab (ComponentName), not one per game session.
+        private static readonly HashSet<string> _warnedMisaligned = new HashSet<string>();
+        private static bool _loggedFalloffForced;
 
         private Transform AimTransform => _aimFrom != null ? _aimFrom : transform;
 
@@ -154,7 +163,7 @@ namespace CustomEwarComponent
         public override WeaponType WepType => _showInEWarTab ? WeaponType.EWar : WeaponType.Fixed;
 
         // Interface re-implementation: WeaponGroup.IFacingDriver.NeedsFacing reads
-        // IWeapon.FixedAiming, so the ship turns even though WepType is EWar.
+        // IWeapon.FixedAiming (live, every call), so the ship turns even though WepType is EWar.
         // Fail-safe: vanilla WeaponGroup.GetFacingForTargetInternal casts EVERY member to
         // IFixedWeapon. In a mixed group (e.g. with a turreted jammer) that throws
         // InvalidCastException every frame. So in a mixed group we report false -> group
@@ -241,6 +250,8 @@ namespace CustomEwarComponent
             {
                 if (muzzle is FollowingInstanceMuzzle following)
                     following.OnInstanceSpawned += HandleInstanceSpawned;
+                if (muzzle is HummingEWarFollowingMuzzle humming && humming.CurvedArea)
+                    _hasCurvedMuzzle = true;
             }
         }
 
@@ -251,12 +262,40 @@ namespace CustomEwarComponent
             Vector3 local = Socket.RootTransform.InverseTransformDirection(transform.up);
             _facingDirection = local.normalized.RemoveTransients().ClosestSide();
 
-            // Setup check: aim/cone axis must match the facing axis, otherwise the ship
-            // turns forever and never gets "on target".
-            if (!_loggedMisalignment && Vector3.Angle(AimTransform.forward, transform.up) > 5f)
+            CheckAlignment();
+        }
+
+        // Setup check: aim axis must match the facing axis (else the ship turns forever and is
+        // never on target), and the muzzles must point along the aim axis (the jam cone/curve
+        // follows the MUZZLE rotation, the ship aims with Aim From).
+        private void CheckAlignment()
+        {
+            string key = ComponentName ?? name;
+            if (_warnedMisaligned.Contains(key))
+                return;
+
+            Vector3 aim = AimTransform.forward;
+            float facingOff = Vector3.Angle(aim, transform.up);
+            if (facingOff > 5f)
             {
-                _loggedMisalignment = true;
-                Debug.LogWarning($"[FixedEWarComponent] '{ComponentName}': Aim From forward (blue Z) is {Vector3.Angle(AimTransform.forward, transform.up):0}° off the component up axis (green Y). Ship will turn but may never be on target. Rotate the Aim From / muzzle transform.");
+                _warnedMisaligned.Add(key);
+                Debug.LogWarning($"[FixedEWarComponent] '{key}': Aim From forward (blue Z) is {facingOff:0}° off the component up axis (green Y). Ship will turn but may never be on target. Rotate the Aim From / muzzle transform.");
+                return;
+            }
+
+            if (_muzzles == null)
+                return;
+            foreach (Muzzle muzzle in _muzzles)
+            {
+                if (muzzle == null)
+                    continue;
+                float muzzleOff = Vector3.Angle(muzzle.transform.forward, aim);
+                if (muzzleOff > 5f)
+                {
+                    _warnedMisaligned.Add(key);
+                    Debug.LogWarning($"[FixedEWarComponent] '{key}': muzzle '{muzzle.name}' forward is {muzzleOff:0}° off Aim From forward. The jam area follows the muzzle, the ship aims with Aim From - rotate one to match.");
+                    return;
+                }
             }
         }
 
@@ -281,8 +320,22 @@ namespace CustomEwarComponent
         {
             if (!(instance is ISettableEWarParameters settable))
                 return;
+
+            // Curved area: falloff is measured against Cone Fov, which the curve exceeds near the
+            // ship -> negative jamming power. Send 0 (only when the curve will really be used).
+            float falloff = _edgeFalloff;
+            if (_hasCurvedMuzzle && CustomEwarEntryPoint.CurvedPatchActive && falloff != 0f)
+            {
+                if (!_loggedFalloffForced)
+                {
+                    _loggedFalloffForced = true;
+                    Debug.LogWarning($"[FixedEWarComponent] '{ComponentName}': Edge Falloff {_edgeFalloff} ignored (sent as 0) because a muzzle uses Curved Area.");
+                }
+                falloff = 0f;
+            }
+
             // isOmni = false -> cone, follows muzzle orientation.
-            settable.SetParams(_sigType, false, _coneFov, _maxRange, _effectAreaRatio, _radiatedPower, _gain, _edgeFalloff, _showLOB);
+            settable.SetParams(_sigType, false, _coneFov, _maxRange, _effectAreaRatio, _radiatedPower, _gain, falloff, _showLOB);
         }
 
         public bool CanJamAny(int sigMask)

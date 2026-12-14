@@ -12,8 +12,10 @@ namespace CustomEwarComponent
     /// </summary>
     public class JammerMapTint : MonoBehaviour
     {
-        // "EffectColor" in the game's "Shader Graphs/Jamming_Area" shader.
+        // "EffectColor" in the game's "Shader Graphs/Jamming_Area" shader (Shader Graph generated name).
         private static readonly int ColorId = Shader.PropertyToID("Color_67F96457");
+
+        private static bool _loggedNoRenderers;
 
         private Renderer[] _renderers;
         private MaterialPropertyBlock _block;
@@ -29,6 +31,12 @@ namespace CustomEwarComponent
                         found.Add(r);
                 }
                 _renderers = found.ToArray();
+
+                if (_renderers.Length == 0 && !_loggedNoRenderers)
+                {
+                    _loggedNoRenderers = true;
+                    Debug.LogWarning($"[CustomEwarComponent] Map tint: no renderer with shader property 'Color_67F96457' on '{name}' (shader changed?) - tint skipped, vanilla colour used.");
+                }
             }
 
             if (_block == null)
@@ -44,7 +52,7 @@ namespace CustomEwarComponent
             }
         }
 
-        // The effect was returned to the pool.
+        // The effect was returned to the pool (CompleteRepool -> SetActive(false)).
         private void OnDisable()
         {
             if (_renderers == null)

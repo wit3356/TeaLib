@@ -15,7 +15,8 @@ namespace MultiLock.Client
     /// Drop-oldest hotkey on the selected ship (client only).
     ///   key         -> cancel the oldest lock order
     ///   Shift + key -> cancel all lock orders
-    ///   Ctrl + key  -> radar off + cancel all lock orders (jammers untouched). Does nothing if the radar is already off.
+    ///   Ctrl + key  -> radar off + cancel all lock orders (jammers untouched). If the radar is already off, it still drops all locks.
+    ///   RadarOffKey -> the same as Ctrl + key, on its own key (default F3; can be turned off).
     /// Uses vanilla commands only (SkirmishPlayer.CmdCancelShipOrder, HumanSkirmishPlayer.CmdChangeEMCON),
     /// so nothing new goes over the network.
     /// </summary>
@@ -36,7 +37,8 @@ namespace MultiLock.Client
             if (orderInputActive || localPlayer == null)
                 return;
 
-            if (!Input.GetKeyDown(Settings.DropOldestKey))
+            bool radarKey = Settings.RadarOffKey != KeyCode.None && Input.GetKeyDown(Settings.RadarOffKey);
+            if (!radarKey && !Input.GetKeyDown(Settings.DropOldestKey))
                 return;
 
             // The postfix also runs when vanilla returned early, so re-check its conditions.
@@ -51,7 +53,8 @@ namespace MultiLock.Client
 
             try
             {
-                bool radarOff = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+                // Radar off + drop all: the separate radar-off key, or Ctrl + drop-oldest key.
+                bool radarOff = radarKey || Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
                 bool all = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
 
                 if (radarOff)
@@ -85,16 +88,17 @@ namespace MultiLock.Client
         /// <summary>Same as the player dropping all locks and clicking RADAR OFF in the ship panel.</summary>
         private static void RadarOffAndDropAll(HumanSkirmishPlayer player, ShipController ship)
         {
-            if ((ship.EMCONStatus & EmissionStatus.RadarOn) == 0)
-            {
-                MLLog.Verbose($"Hotkey: radar already off on {ship.ShipName}, nothing to do.");
-                return;
-            }
-
             // Locks first (like the vanilla full-EMCON command), then the radar.
+            // Locks are dropped even when the radar is already off: fire-control radars can keep holding them.
             List<string> keys = ClientLockTracker.GetLockKeysOldestFirst(ship);
             foreach (string key in keys)
                 Cancel(player, ship, key);
+
+            if ((ship.EMCONStatus & EmissionStatus.RadarOn) == 0)
+            {
+                MLLog.Verbose($"Hotkey: radar already off on {ship.ShipName}, {keys.Count} lock(s) cancelled.");
+                return;
+            }
 
             player.CmdChangeEMCON(ship, EmissionStatus.RadarOn, false);
             MLLog.Verbose($"Hotkey: radar off and {keys.Count} lock(s) cancelled on {ship.ShipName}.");

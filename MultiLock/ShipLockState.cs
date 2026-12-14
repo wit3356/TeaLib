@@ -319,8 +319,9 @@ namespace MultiLock.Server
 
             float now = Time.time;
 
-            // Radar EMCON off: keep the mapping exactly as it is (locks stay, nothing reshuffles).
-            bool frozen = !_ship.SensorsEnabled;
+            // Radar EMCON off: main radars are off, fire-control radars ignore EMCON and keep working.
+            // No freeze: CanServe skips radars switched off by EMCON (RadarOn), so new locks go straight to the FCRs.
+            bool frozen = false; // kept so the passes below stay unchanged
 
             _tracks.Clear();
             foreach (Entry e in _entries)
@@ -443,7 +444,7 @@ namespace MultiLock.Server
                 // 4. Spare radars back up the newest locks they can serve (strongest spare first).
                 foreach (Slot s in _slots)
                 {
-                    if (s.Holder != null || !s.Sensor.IsWorking)
+                    if (s.Holder != null || !s.Sensor.IsWorking || !RadarOn(s.Sensor))
                         continue;
 
                     for (int i = _active.Count - 1; i >= 0; i--)
@@ -725,14 +726,11 @@ namespace MultiLock.Server
 
         private void RetryLocks()
         {
-            if (!_ship.SensorsEnabled)
-                return;
-
             // Re-request held locks: a sensor drops its lock request by itself after a weak signal.
             // DeltaSensor ignores the call if it already holds that lock.
             foreach (Slot s in _slots)
             {
-                if (s.Holder != null && s.Sensor.IsWorking)
+                if (s.Holder != null && s.Sensor.IsWorking && RadarOn(s.Sensor))
                     s.Sensor.SetLockedTarget(s.Holder.Task.TargetID);
             }
         }
@@ -770,13 +768,23 @@ namespace MultiLock.Server
             slot.BadSince = -1f;
         }
 
+        /// <summary>
+        /// Same rule vanilla uses in ShipController.UpdateModuleEMCONStatus: an active sensor is on when it ignores
+        /// EMCON (fire-control radars) or the ship's radar is on. Not ISensorComponent.Enabled: a fire-control
+        /// radar may report Enabled only while it has a target, which would stop it from ever being assigned one.
+        /// </summary>
+        private bool RadarOn(ISensorComponent sensor)
+        {
+            return sensor.IgnoreEMCON || _ship.SensorsEnabled;
+        }
+
         private bool CanServe(Slot slot, ITrack track, bool ignoreCooldown = false)
         {
             if (track == null || !track.IsValid)
                 return false;
 
             ISensorComponent sensor = slot.Sensor;
-            if (!sensor.IsWorking)
+            if (!sensor.IsWorking || !RadarOn(sensor))
                 return false;
 
             if (!ignoreCooldown && slot.CantLockUntil.Count > 0 && slot.CantLockUntil.TryGetValue(track.ID, out float until))

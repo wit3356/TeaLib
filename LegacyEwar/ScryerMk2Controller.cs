@@ -713,17 +713,45 @@ namespace LegacyJammers
         // Jammer range
         // ------------------------------------------------------------------
 
-        // Asks the jammer itself whether the missile is inside its range (the same check point defence uses).
-        // factor < 1 shrinks the range: the missile's distance is scaled up by 1/factor before asking.
-        private static bool InJammerRange(IWeapon wep, ITrack track, float factor)
+        // Is the missile inside this jammer's own range x factor (distance from the jammer)?
+        // Not IWeapon.IsTargetInRange: the game's version returns true for any weapon without ammo,
+        // which every jammer is, so it would say "in range" at any distance.
+        // fallbackRange is used if the jammer's range can't be read.
+        private static bool InJammerRange(IWeapon wep, ITrack track, float factor, float fallbackRange)
         {
-            Vector3 pos = track.KnownPosition;
-            if (factor > 0f && !Mathf.Approximately(factor, 1f))
+            float range = JammerRange(wep) ?? fallbackRange;
+            return Vector3.Distance(wep.AimFromPosition, track.KnownPosition) <= range * factor;
+        }
+
+        private static System.Reflection.FieldInfo _omniRangeField;
+        private static bool _omniRangeWarned;
+
+        // The jammer's range in game units: the same value the game gives its jamming effect (SetParams).
+        // Cone jammer: TurretedEWarComponent.MaxEffectiveRange returns its _maxRange.
+        // Omni jammer: no public range, so its protected _maxRange is read once by reflection.
+        // null if it can't be read (then the fixed Defensive / Offensive Jammer Range is used).
+        private static float? JammerRange(IWeapon wep)
+        {
+            if (wep is OmnidirectionalEWarComponent omni)
             {
-                Vector3 from = wep.AimFromPosition;
-                pos = from + (pos - from) / factor;
+                try
+                {
+                    if (_omniRangeField == null)
+                        _omniRangeField = typeof(OmnidirectionalEWarComponent).GetField("_maxRange",
+                            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                    if (_omniRangeField != null && _omniRangeField.GetValue(omni) is float range)
+                        return range;
+                }
+                catch (Exception) { }
+
+                if (!_omniRangeWarned)
+                {
+                    _omniRangeWarned = true;
+                    Debug.LogWarning("[Scryer Mk II] Could not read the omnidirectional jammer's range; using Defensive Jammer Range instead.");
+                }
+                return null;
             }
-            return wep.IsTargetInRange(pos, track.AbsoluteVelocity, track.Age, false);
+            return wep.MaxEffectiveRange;
         }
 
         // Used by CollectThreats so missiles inside a long-range jammer aren't cut off by the fixed ranges.
@@ -734,11 +762,11 @@ namespace LegacyJammers
             float factor = _jammerRangeFactor * _releaseRangeMargin;
             if (_omniJammers != null)
                 foreach (IWeapon wep in _omniJammers)
-                    if (wep != null && wep.IsFunctional && InJammerRange(wep, track, factor))
+                    if (wep != null && wep.IsFunctional && InJammerRange(wep, track, factor, _defensiveJammerRange))
                         return true;
             if (_coneJammers != null)
                 foreach (IWeapon wep in _coneJammers)
-                    if (wep != null && wep.IsFunctional && InJammerRange(wep, track, factor))
+                    if (wep != null && wep.IsFunctional && InJammerRange(wep, track, factor, _offensiveJammerRange))
                         return true;
             return false;
         }
@@ -747,7 +775,7 @@ namespace LegacyJammers
         private bool DefensiveEngages(IWeapon wep, Threat t, float margin)
         {
             return _useJammerRange
-                ? InJammerRange(wep, t.Track, _jammerRangeFactor * margin)
+                ? InJammerRange(wep, t.Track, _jammerRangeFactor * margin, _defensiveJammerRange)
                 : t.Range <= _defensiveJammerRange * margin;
         }
 
@@ -757,7 +785,7 @@ namespace LegacyJammers
             if (!wep.CanTrainOnTarget(t.Track.KnownPosition))
                 return false;
             return _useJammerRange
-                ? InJammerRange(wep, t.Track, _jammerRangeFactor * margin)
+                ? InJammerRange(wep, t.Track, _jammerRangeFactor * margin, _offensiveJammerRange)
                 : Engages(t, _offensiveJammerRange, _offensiveJammerTimeToGo, margin);
         }
 

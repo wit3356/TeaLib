@@ -369,8 +369,8 @@ namespace AndrakeHullSections
 
         // ---------------------------------------------------------------- swap
 
-        // Rebuilds the ship with the new layout: copy to XML, create the new ship, make it active, delete the old one,
-        // put the new one back at the old fleet position. Fit, name, callsign, weapon groups come from the XML;
+        // Rebuilds the ship with the new layout: copy to XML, create the new ship, delete the old one, put the new one
+        // back at the old fleet position, make it active. Fit, name, callsign, weapon groups come from the XML;
         // components on sockets that no longer exist are dropped by vanilla ("Socket with key ... not found").
         private static void Swap(ShipEditorPane pane, EditorShipController oldEditorShip, RandomModularHull.RandomHullConfiguration newConfig)
         {
@@ -392,15 +392,19 @@ namespace AndrakeHullSections
             }
 
             EditorShipController createdEditor = created.GetComponent<EditorShipController>();
-            _eSetActiveShip.Invoke(comp, new object[] { createdEditor });
 
+            // Same order as vanilla FleetCompositionSubmodeController.DeleteShip: delete first, then make the new ship
+            // active, so OnActiveShipSet updates the fleet stats with only one copy of the ship in the fleet.
             oldShip.Hull.RemoveAllPaintableSegmentsFromBaker();
-            fleetCtrl.DeleteShip(oldEditorShip);
+            if (fleetCtrl.DeleteShip(oldEditorShip) < 0)
+                Debug.LogError("[AndrakeHullSections] Could not delete the old ship after the section swap.");
 
             List<Ship> order = fleet.FleetShips.ToList();
             order.Remove(created);
             order.Insert(Mathf.Clamp(index, 0, order.Count), created);
             fleet.ReorderShips(order);
+
+            _eSetActiveShip.Invoke(comp, new object[] { createdEditor });
 
             FastNameplateBaker baker = SingletonMonobehaviour<FastNameplateBaker>.Instance;
             if (baker != null) baker.BakeAll();

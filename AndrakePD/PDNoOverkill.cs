@@ -255,7 +255,7 @@ namespace AndrakePD
         }
 
         /// One row per ReportHit call (result is the HitResult enum name; "None" = no hit).
-        internal static void Hit(DiscreteWeaponComponent w, object[] args)
+        internal static void Hit(DiscreteWeaponComponent w, Game.HitResult result, float damage, bool destroyed)
         {
             if (_writer == null) return;
             float now = Time.time;
@@ -264,12 +264,9 @@ namespace AndrakePD
             c[2] = F(now);
             c[3] = I(id);
             c[4] = Clean(w.SocketName);
-            if (args != null && args.Length >= 3)
-            {
-                c[17] = args[0] != null ? Clean(args[0].ToString()) : "";
-                c[18] = args[1] is float d ? F(d) : "";
-                c[19] = args[2] is bool b && b ? "1" : "0";
-            }
+            c[17] = Clean(result.ToString());
+            c[18] = F(damage);
+            c[19] = destroyed ? "1" : "0";
             if (Last.TryGetValue(id, out LastShot ls))
             {
                 c[20] = I(ls.Seq);
@@ -1007,21 +1004,23 @@ namespace AndrakePD
         private static bool Prepare() =>
             AccessTools.Method(typeof(DiscreteWeaponComponent), "ReportHit") != null;
 
-        // __args = (HitResult result, float damage, bool destroyed), passed as boxed values so
-        // this file does not depend on which namespace HitResult lives in.
-        private static void Postfix(DiscreteWeaponComponent __instance, object[] __args)
+        // Vanilla: DiscreteWeaponComponent.ReportHit(Game.HitResult result, float damage, bool destroyed).
+        // Arguments are taken by NAME, not through __args: the HarmonyX 2.5.5 shared on the
+        // Workshop has no __args support (it reads any "__" name as an index like __0 and throws
+        // "Parameter __args does not contain a valid index", failing the whole PatchAll).
+        // Name matching works on both HarmonyX 2.5.5 and Harmony 2.2.2.
+        private static void Postfix(DiscreteWeaponComponent __instance, Game.HitResult result, float damage, bool destroyed)
         {
             try
             {
                 if (!NetworkServer.active || !PDNoOverkillCore.Ok) return;
                 if (PDNoOverkillCore.GetMarker(__instance) == null) return;
 
-                if (__args != null && __args.Length >= 3 && __args[2] is bool destroyed && destroyed &&
-                    __args[0] != null && Convert.ToInt32(__args[0], CultureInfo.InvariantCulture) != 0 &&
+                if (destroyed && result != Game.HitResult.None &&
                     PDNoOverkillCore.LastShot.TryGetValue(__instance, out PDNoOverkillCore.ShotRecord rec))
                     PDNoOverkillCore.MarkKilled(rec.LastTarget);
 
-                if (PDNoOverkillDebug.Enabled) PDNoOverkillDebug.Hit(__instance, __args);
+                if (PDNoOverkillDebug.Enabled) PDNoOverkillDebug.Hit(__instance, result, damage, destroyed);
             }
             catch (Exception e) { PDNoOverkillLog.Error(e); }
         }

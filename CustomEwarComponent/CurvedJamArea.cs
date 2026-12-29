@@ -399,12 +399,21 @@ namespace CustomEwarComponent
         private int _rings, _sides;
         private bool _flat;
 
+        /// <summary>True while the helper keeps the curved mesh applied (or waits for the display).</summary>
+        public bool IsRunning => _active;
+
+        /// <summary>True when the last check refused the curve (Edge Falloff != 0 on the effect).
+        /// Reset by Begin and on repool. The muzzle re-calls Begin while firing, so a transient
+        /// refusal heals itself.</summary>
+        public bool Refused { get; private set; }
+
         public void Begin(ActiveEWarEffect effect, float curveA, float exponent, int rings, int sides, bool flat)
         {
             _effect = effect;
             _mf = CurvedJamArea.GetAreaDisplay(effect); // serialized field, constant per effect
             _a = curveA; _exponent = exponent; _rings = rings; _sides = sides; _flat = flat;
             _applied = null;
+            Refused = false;
             _active = _mf != null;
             TryApply();
         }
@@ -428,8 +437,9 @@ namespace CustomEwarComponent
             }
             if (!CurvedJamArea.CurveAllowedOnEffect(_effect))
             {
-                _active = false; // server jams with the cone -> keep the vanilla mesh, stop checking
+                _active = false; // server jams with the cone -> keep the vanilla mesh
                 _applied = null;
+                Refused = true;
                 return;
             }
             _applied = CurvedJamArea.ApplyDisplay(_effect, _mf, _a, _exponent, _rings, _sides, _flat);
@@ -440,6 +450,7 @@ namespace CustomEwarComponent
         {
             _active = false;
             _applied = null;
+            Refused = false;
         }
     }
 }

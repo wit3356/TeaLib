@@ -1,6 +1,7 @@
 // AndrakeAreaEffect.cs - base class for anything that "leeches" on an AndrakeArea.
 //
-// Put the effect on the SAME GameObject as the AndrakeArea. Every area tick the area hands over the
+// Put the effect on the SAME GameObject as the AndrakeArea. Adding an effect in the Inspector adds
+// AndrakeArea (required) and AreaDisplay (optional, removable) automatically. Every area tick the area hands over the
 // ships inside; this base class works out who entered and who left and calls:
 //   OnTargetEnter(ship)            once when a ship starts being affected
 //   OnTargetTick(ship, elapsed)    every later tick while it stays
@@ -95,6 +96,18 @@ namespace AndrakeAreaEffects
         protected virtual void OnDisable()
         {
             ReleaseAll();
+        }
+
+        // Editor only: Unity calls Reset when the component is added in the Inspector (or Reset is
+        // clicked). AndrakeArea is added automatically by [RequireComponent] and can't be removed while
+        // an effect needs it. AreaDisplay is added here instead, so it stays optional: remove it if a
+        // module should have no bubble.
+        protected virtual void Reset()
+        {
+            if (GetComponent<AreaDisplay>() == null)
+            {
+                gameObject.AddComponent<AreaDisplay>();
+            }
         }
     }
 }

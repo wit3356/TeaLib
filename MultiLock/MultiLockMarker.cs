@@ -3,9 +3,11 @@ using UnityEngine;
 namespace MultiLock
 {
     /// <summary>
-    /// Opt-in marker. Put it on a module prefab next to its HullComponent.
-    /// A ship that carries any component with this marker uses multi-lock.
-    /// The module's condition does not matter (fitted = enabled).
+    /// Opt-in marker. Two places work:
+    ///  - On the hull prefab root (next to the hull script): every ship of that hull uses multi-lock,
+    ///    always on (it can't be knocked out).
+    ///  - On a module prefab next to its HullComponent: a ship with that module fitted uses multi-lock
+    ///    while at least one marked module is functional; with all of them destroyed only the newest lock holds radars.
     ///
     /// NEVER rename this class, its namespace or the assembly once it is used on prefabs
     /// (bundles store assembly + namespace + class name).

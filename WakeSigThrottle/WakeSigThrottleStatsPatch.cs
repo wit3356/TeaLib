@@ -6,6 +6,7 @@ using HarmonyLib;
 using Ships;
 using UnityEngine;
 using Utility;
+using Utility.Localization;
 
 namespace ThrottleWakeSignature
 {
@@ -29,14 +30,14 @@ namespace ThrottleWakeSignature
     {
         private static readonly (string Label, MovementSpeed Speed)[] Rows =
         {
-            ("FQ", MovementSpeed.FlightQuarters),
-            ("1/3", MovementSpeed.OneThird),
-            ("2/3", MovementSpeed.TwoThirds),
-            ("Full", MovementSpeed.Full),
-            ("Flank", MovementSpeed.Flank),
+            ("$ANDRAKE_WAKESIG_ROW_FQ|FQ|", MovementSpeed.FlightQuarters),
+            ("$ANDRAKE_WAKESIG_ROW_ONETHIRD|1/3|", MovementSpeed.OneThird),
+            ("$ANDRAKE_WAKESIG_ROW_TWOTHIRDS|2/3|", MovementSpeed.TwoThirds),
+            ("$ANDRAKE_WAKESIG_ROW_FULL|Full|", MovementSpeed.Full),
+            ("$ANDRAKE_WAKESIG_ROW_FLANK|Flank|", MovementSpeed.Flank),
         };
 
-        private const string HeaderLabel = "Wake by Throttle";
+        private const string HeaderLabel = "$ANDRAKE_WAKESIG_HEADER|Wake by Throttle|";
         private const string RowIndent = "   ";
 
         // Wake values at or above this are shown in red (the number, not just the bracket).
@@ -75,7 +76,7 @@ namespace ThrottleWakeSignature
                 .Select(kv => kv.Value)
                 .ToList();
 
-            sigs.Add((HeaderLabel, ""));
+            sigs.Add((HeaderLabel.Localize(), ""));
 
             foreach ((string label, MovementSpeed speed) in Rows)
             {
@@ -89,7 +90,7 @@ namespace ThrottleWakeSignature
 
                 // Vanilla row formatter: "216 (+20%)", same colours/format as the vanilla row.
                 (string rowLabel, string rowText) =
-                    StatValue.FormatStatTextRow(RowIndent + label, stat.Unit, value, literal, modifier, stat.Attribute);
+                    StatValue.FormatStatTextRow(RowIndent + label.Localize(), stat.Unit, value, literal, modifier, stat.Attribute);
 
                 // Colour the number itself red when the wake is at or above the warning threshold.
                 float shown = value * stat.Attribute.TextValueMultiplier;

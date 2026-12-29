@@ -31,10 +31,13 @@ namespace MultiLock.Server
     ///    target, e.g. a backup = zero gap); else shifts another lock to make room; else takes the radar of
     ///    the oldest lock that holds one (that lock waits).
     ///  - Spare radars back up the newest locks.
+    ///  - Hull marker (MultiLockMarker on the hull prefab root): multi-lock is always on, the module rule below is skipped.
     ///  - Module: multi-lock needs at least one functional marked module (2 s grace). While none works,
     ///    only the newest lock holds radars (all of them, vanilla-like); the others wait and come back on repair.
     ///  - Lock verification: if a radar does not really hold its assigned lock after a few seconds
     ///    (stealth, weak signal, jamming), that radar+target pair is blocked for a while and the lock moves.
+    ///    Turreted radars: the time counts only while the target is inside the radar's cone, so a turret that is still
+    ///    turning is not given up on (unless it can't get there within ConeTimeout). A dropped lock restarts the time.
     ///    Jammed locks: (A) a lock that failed verification ("struggling") only uses free radars, never takes or
     ///    shifts radars of other locks; (B) spare radars keep backing it up despite the block (they keep trying,
     ///    vanilla-like burn-through) and a spare radar that really gets the lock is promoted at once.
@@ -46,7 +49,8 @@ namespace MultiLock.Server
         private const float RetryInterval = 3f;           // re-request locks (after weak signal / radar back on)
         private const float RangeMargin = 1.05f;
         private const float VerifyTimeFixed = 6f;         // time a fixed radar gets to acquire its lock
-        private const float VerifyTimeTurret = 10f;       // turreted radars may need to swing first
+        private const float VerifyTimeTurret = 10f;       // same for a turreted radar, counted while the target is inside its cone
+        private const float ConeTimeout = 16f;            // turreted radar that still hasn't got the target into its cone
         private const float CantLockCooldown = 12f;       // how long a failed radar+target pair is avoided
         private const float ModuleGrace = 2f;             // module must stay up/down this long before the mode switches
         private const float StrengthTieDb = 0.5f;         // radars within this many dB count as equally strong
@@ -87,12 +91,14 @@ namespace MultiLock.Server
             public float BadSince = -1f;
             public TrackIdentifier? Applied;
             public bool AppliedSet;
-            public float AppliedAt;
+            public float VerifySince;     // unlocked since: lock requested, radar assigned, or lock last seen
+            public float ConeSince = -1f; // target inside the radar's cone since (-1 = it is outside)
             public readonly Dictionary<TrackIdentifier, float> CantLockUntil = new Dictionary<TrackIdentifier, float>();
         }
 
         private readonly ShipController _ship;
         private readonly List<HullComponent> _modules;
+        private readonly bool _hullMarked; // marker on the hull prefab root: multi-lock always on (no module to lose)
         private readonly List<Entry> _entries = new List<Entry>();
         private readonly List<Entry> _active = new List<Entry>(); // entries allowed to hold radars this pass
         private readonly List<Slot> _slots = new List<Slot>();
@@ -107,10 +113,11 @@ namespace MultiLock.Server
         private bool _moduleRaw = true;
         private float _moduleRawSince;
 
-        public ShipLockState(ShipController ship, List<HullComponent> modules)
+        public ShipLockState(ShipController ship, List<HullComponent> modules, bool hullMarked)
         {
             _ship = ship;
             _modules = modules ?? new List<HullComponent>();
+            _hullMarked = hullMarked;
             _moduleRaw = _moduleActive = AnyModuleWorking();
             _moduleRawSince = Time.time;
         }
@@ -376,7 +383,7 @@ namespace MultiLock.Server
 
                 s.BadSince = -1f;
 
-                if (VerificationFailed(s, s.Holder, now))
+                if (VerificationFailed(s, s.Holder, t, now))
                 {
                     TrackIdentifier id = s.Holder.Task.TargetID;
                     s.CantLockUntil[id] = now + CantLockCooldown;
@@ -477,7 +484,7 @@ namespace MultiLock.Server
                 s.Sensor.SetLockedTarget(desired);
                 s.Applied = desired;
                 s.AppliedSet = true;
-                s.AppliedAt = now;
+                RestartVerify(s, now);
                 changed = true;
             }
 
@@ -658,7 +665,7 @@ namespace MultiLock.Server
             return best;
         }
 
-        private bool VerificationFailed(Slot s, Entry holder, float now)
+        private bool VerificationFailed(Slot s, Entry holder, ITrack track, float now)
         {
             if (s.Backup || s.Probe == null || !s.Probe.CanVerify)
                 return false;
@@ -675,6 +682,8 @@ namespace MultiLock.Server
 
             if (locked)
             {
+                RestartVerify(s, now); // if this lock drops later, the radar gets the full time to get it back
+
                 if (holder.Struggling)
                 {
                     holder.Struggling = false;
@@ -689,12 +698,33 @@ namespace MultiLock.Server
                 return false;
             }
 
-            float wait = s.Probe.IsTurret ? VerifyTimeTurret : VerifyTimeFixed;
-            if (now - s.AppliedAt < wait)
-                return false;
+            if (!s.Probe.IsTurret)
+            {
+                if (now - s.VerifySince < VerifyTimeFixed)
+                    return false;
+            }
+            else if (s.Probe.HasInCone(track.TruePosition))
+            {
+                if (s.ConeSince < 0f)
+                    s.ConeSince = now;
+                if (now - s.ConeSince < VerifyTimeTurret)
+                    return false;
+            }
+            else
+            {
+                s.ConeSince = -1f; // still turning
+                if (now - s.VerifySince < ConeTimeout)
+                    return false;
+            }
 
             // Safety: only act once we have seen at least one real lock, which proves LockedTrack is maintained on the server.
             return _verificationProven;
+        }
+
+        private static void RestartVerify(Slot s, float now)
+        {
+            s.VerifySince = now;
+            s.ConeSince = -1f;
         }
 
         /// <summary>Updates the debounced module state. Returns true if the effective mode changed.</summary>
@@ -716,6 +746,9 @@ namespace MultiLock.Server
 
         private bool AnyModuleWorking()
         {
+            if (_hullMarked)
+                return true;
+
             foreach (HullComponent m in _modules)
             {
                 if (m != null && m.IsFunctional)
@@ -766,6 +799,11 @@ namespace MultiLock.Server
             slot.Holder = entry;
             slot.Backup = false;
             slot.BadSince = -1f;
+
+            // A backup radar may have been requested on this target long ago: its time as main radar starts now.
+            // Struggling locks don't get this, so they never hold a free radar longer than needed.
+            if (!entry.Struggling)
+                RestartVerify(slot, Time.time);
         }
 
         /// <summary>

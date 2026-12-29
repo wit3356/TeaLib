@@ -14,6 +14,9 @@
 //  * Sequence packs: any other subfolder of a track folder is a pack. Its files play in natural name
 //    order; a file with "intro" or "start" in its name plays once first, the rest loops in order.
 //  * mixed.txt in a folder: vanilla joins the pool (empty file = equal share, "30" = about 30%).
+//  * vanilla.txt in a folder: game tracks (also campaign ones) join the pool by their Addressables name,
+//    one per line, e.g. "ss-battle", "Campaign/Music/tbr-post" or a part of a music set "fl-skirmish:Fight".
+//    "in order" at the end of a line plays a segmented track's parts in their order instead of at random.
 //  * Long files: MaxFileSizeMB limit, clips load one at a time, optional resume position.
 
 using System;
@@ -25,7 +28,10 @@ using System.Linq;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
+using UnityEngine.AddressableAssets;
 using UnityEngine.Networking;
+using UnityEngine.ResourceManagement.AsyncOperations;
+using UnityEngine.ResourceManagement.ResourceLocations;
 using UnityEngine.SceneManagement;
 using Game;
 using Modding;   // IModEntryPoint
@@ -323,6 +329,322 @@ namespace MusicOverride
         }
     }
 
+    // ------------------------------------------------------------------ a game track referenced by name (vanilla.txt)
+    // Wraps a MusicTrack that ships with the game (or a mod catalog), e.g. the campaign's "ss-battle".
+    // Play/Stop go straight to the game's own track, so segmented tracks keep their intro, shuffle and crossfades.
+    internal class VanillaRefTrack : UserTrack
+    {
+        public string Spec;               // the line from vanilla.txt
+        public string Address;            // resolved Addressables key
+        public string Part;               // Hunt / Fight / Recovery when the address is a music set, else null
+        public bool InOrder;              // "in order": the parts of a segmented track play in their order
+        public MusicTrack Inner;          // the game's track, once loaded
+        public bool Loading;
+        public bool Failed;
+        public VanillaRefTrack Canonical; // one wrapper per game track: two lines naming the same track share it
+        private bool _playing;
+
+        public override bool Ready { get { return Inner != null; } }
+        public override bool InUse { get { return _playing; } }
+
+        public override void Play(IMusicSource playFrom)
+        {
+            _playing = true;
+            Inner.Play(playFrom);
+        }
+
+        public override void Stop()
+        {
+            _playing = false;
+            if (Inner != null) Inner.Stop();
+        }
+
+        public override void PrepareToStop()
+        {
+            if (Inner != null) Inner.PrepareToStop();
+        }
+    }
+
+    // Plays the clips of a game SegmentedMusicTrack in their order (intro once, then the parts looping in order)
+    // instead of at random. Scheduling copies vanilla SegmentedMusicTrack: the next part is started with
+    // PlayScheduled on the music manager's second AudioSource, so the joins are as gapless as in vanilla.
+    internal class OrderedSegmentTrack : MusicTrack
+    {
+        private const float BufferTime = 2f;          // vanilla _bufferTime
+        public AudioClip[] Intros;
+        public AudioClip[] Clips;
+        public double MergeTime;
+        private IMusicSource _playingOn;
+        private Coroutine _play;
+        private AudioSource _activeSource;
+
+        private static readonly BindingFlags F = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        // null if the game track is not segmented (or has no parts)
+        public static OrderedSegmentTrack From(MusicTrack t)
+        {
+            var seg = t as SegmentedMusicTrack;
+            if (seg == null) return null;
+            var clips = typeof(SegmentedMusicTrack).GetField("_clips", F)?.GetValue(seg) as AudioClip[];
+            if (clips == null || clips.Length == 0) return null;
+            var o = ScriptableObject.CreateInstance<OrderedSegmentTrack>();
+            o.hideFlags = HideFlags.HideAndDontSave;
+            o.name = t.name + " (in order)";
+            o.Clips = clips.Where(c => c != null).ToArray();
+            o.Intros = (typeof(SegmentedMusicTrack).GetField("_intros", F)?.GetValue(seg) as AudioClip[] ?? new AudioClip[0])
+                       .Where(c => c != null).ToArray();
+            object m = typeof(SegmentedMusicTrack).GetField("_mergeTime", F)?.GetValue(seg);
+            o.MergeTime = m is double d ? d : 0.2;
+            return o.Clips.Length > 0 ? o : null;
+        }
+
+        public override void Play(IMusicSource playFrom)
+        {
+            _playingOn = playFrom;
+            _playingOn.Source.loop = false;
+            _activeSource = _playingOn.Source;
+            _play = _playingOn.StartCoroutine(Run());
+        }
+
+        private IEnumerator Run()
+        {
+            if (Intros.Length > 0)
+            {
+                AudioClip intro = Intros[0];
+                _playingOn.Source.clip = intro;
+                _playingOn.Source.time = 0f;
+                _playingOn.Source.Play();
+                yield return new WaitForSecondsRealtime(intro.length - BufferTime);
+            }
+            int next = 0;
+            while (_playingOn != null)
+            {
+                AudioClip clip = Clips[next];
+                next = (next + 1) % Clips.Length;
+                double timeRemaining = TimeRemaining(_playingOn.Source);
+                _playingOn.NextSource.clip = clip;
+                _playingOn.NextSource.loop = false;
+                _playingOn.NextSource.volume = SingletonMonobehaviour<MusicManager>.Instance.MaxVolume;
+                _playingOn.NextSource.time = 0f;
+                _playingOn.NextSource.PlayScheduled(AudioSettings.dspTime + timeRemaining - MergeTime);
+                yield return new WaitForSecondsRealtime(BufferTime);
+                if (_playingOn == null) break;
+                _playingOn.FlipSources();
+                _activeSource = _playingOn.Source;
+                yield return new WaitForSecondsRealtime((float)TimeRemaining(_playingOn.Source) - BufferTime);
+            }
+            _play = null;
+        }
+
+        private static double TimeRemaining(AudioSource source)
+        {
+            if (source.clip == null) return 0.0;
+            int f = source.clip.frequency;
+            return (double)source.clip.samples / f - (double)source.timeSamples / f;
+        }
+
+        public override void Stop()
+        {
+            if (_playingOn == null) return;
+            if (_activeSource != null) _activeSource.Stop();
+            if (_play != null) { _playingOn.StopCoroutine(_play); _play = null; }
+            _playingOn = null;
+            _activeSource = null;
+        }
+
+        public override void PrepareToStop()
+        {
+            if (_playingOn == null || _play == null) return;
+            _playingOn.StopCoroutine(_play);
+            _play = null;
+        }
+    }
+
+    // Reads vanilla.txt files and loads the named game tracks (once per session; they are never released).
+    internal static class VanillaRefs
+    {
+        public const string FileName = "vanilla.txt";
+        // tried in this order, so "ss-battle" finds "Campaign/Music/ss-battle"
+        private static readonly string[] Prefixes = { "", "Campaign/Music/", "Music/" };
+        public static readonly string[] Parts = { "Hunt", "Fight", "Recovery" };
+
+        private static readonly Dictionary<string, VanillaRefTrack> _bySpec =
+            new Dictionary<string, VanillaRefTrack>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<MusicTrack, VanillaRefTrack> _byInner =
+            new Dictionary<MusicTrack, VanillaRefTrack>();
+        private static readonly HashSet<string> _warned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // One entry per usable line. Lines starting with # or // are comments.
+        public static List<VanillaRefTrack> ReadFile(string path)
+        {
+            var list = new List<VanillaRefTrack>();
+            string[] lines;
+            try { lines = File.ReadAllLines(path); }
+            catch (Exception e) { Log.Error("Could not read " + path, e); return list; }
+            foreach (string raw in lines)
+            {
+                string line = (raw ?? "").Trim();
+                if (line.Length == 0 || line.StartsWith("#") || line.StartsWith("//")) continue;
+                VanillaRefTrack r = Get(line, path);
+                if (r != null) list.Add(r);
+            }
+            return list;
+        }
+
+        private static void WarnOnce(string key, string msg)
+        {
+            if (_warned.Add(key)) Log.Info(msg);
+        }
+
+        public static VanillaRefTrack Get(string spec, string from)
+        {
+            VanillaRefTrack w;
+            if (_bySpec.TryGetValue(spec, out w)) return w.Failed ? null : w;
+
+            string name = spec, part = null;
+            bool inOrder = false;
+            const string Ordered = "in order";
+            if (name.EndsWith(Ordered, StringComparison.OrdinalIgnoreCase))
+            {
+                inOrder = true;
+                name = name.Substring(0, name.Length - Ordered.Length).Trim();
+            }
+            int colon = name.LastIndexOf(':');
+            if (colon > 0)
+            {
+                part = name.Substring(colon + 1).Trim();
+                name = name.Substring(0, colon).Trim();
+                string match = Parts.FirstOrDefault(x => string.Equals(x, part, StringComparison.OrdinalIgnoreCase));
+                if (match == null)
+                {
+                    WarnOnce(spec, "'" + spec + "' in " + from + ": unknown set part '" + part + "' (use Hunt, Fight or Recovery).");
+                    return null;
+                }
+                part = match;
+            }
+
+            Type type = part == null ? typeof(MusicTrack) : typeof(DynamicSkirmishMusicSet);
+            string address = Resolve(name, type);
+            if (address == null)
+            {
+                // not cached: a mod catalog that loads later may still add it (the next rescan tries again)
+                WarnOnce(spec, "'" + spec + "' in " + from + ": no game " + (part == null ? "music track" : "music set")
+                               + " with that name. The console command mo_vanilla lists the names.");
+                return null;
+            }
+
+            w = ScriptableObject.CreateInstance<VanillaRefTrack>();
+            w.hideFlags = HideFlags.HideAndDontSave;   // else UnloadUnusedAssets may destroy it
+            w.name = "MO:ref " + spec;
+            w.Spec = spec;
+            w.Address = address;
+            w.Part = part;
+            w.InOrder = inOrder;
+            w.Canonical = w;
+            _bySpec[spec] = w;
+            if (!Application.isBatchMode) Load(w);       // a server never plays music
+            return w;
+        }
+
+        // First Addressables key that exists for this type: the name as written, then with the usual folders.
+        private static string Resolve(string name, Type type)
+        {
+            foreach (string pre in Prefixes)
+            {
+                string key = pre + name;
+                foreach (var loc in Addressables.ResourceLocators)
+                {
+                    IList<IResourceLocation> found;
+                    if (loc.Locate(key, type, out found) && found != null && found.Count > 0) return key;
+                }
+            }
+            return null;
+        }
+
+        private static void Load(VanillaRefTrack w)
+        {
+            w.Loading = true;
+            try
+            {
+                if (w.Part == null)
+                {
+                    var h = Addressables.LoadAssetAsync<MusicTrack>(w.Address);
+                    h.Completed += op =>
+                    {
+                        w.Loading = false;
+                        if (op.Status == AsyncOperationStatus.Succeeded && op.Result != null) SetInner(w, op.Result);
+                        else Fail(w, op.OperationException);
+                    };
+                }
+                else
+                {
+                    var h = Addressables.LoadAssetAsync<DynamicSkirmishMusicSet>(w.Address);
+                    h.Completed += op =>
+                    {
+                        w.Loading = false;
+                        if (op.Status != AsyncOperationStatus.Succeeded || op.Result == null) { Fail(w, op.OperationException); return; }
+                        DynamicSkirmishMusicSet set = op.Result;
+                        MusicTrack t = w.Part == "Hunt" ? set.HuntTrack : w.Part == "Fight" ? set.FightTrack : set.RecoveryTrack;
+                        if (t != null) SetInner(w, t);
+                        else Fail(w, null);
+                    };
+                }
+            }
+            catch (Exception e) { w.Loading = false; Fail(w, e); }
+        }
+
+        private static void SetInner(VanillaRefTrack w, MusicTrack inner)
+        {
+            if (w.InOrder)
+            {
+                OrderedSegmentTrack o = OrderedSegmentTrack.From(inner);
+                if (o != null) inner = o;
+                else Log.Info("'" + w.Spec + "': '" + inner.name + "' has no parts to order - it plays as the game plays it.");
+            }
+            w.Inner = inner;
+            VanillaRefTrack first;
+            if (_byInner.TryGetValue(inner, out first)) w.Canonical = first;
+            else _byInner[inner] = w;
+            Log.Info("Game track '" + w.Spec + "' ready (" + w.Address + (w.Part != null ? " " + w.Part : "")
+                     + " = '" + inner.name + "', " + inner.GetType().Name + ").");
+        }
+
+        private static void Fail(VanillaRefTrack w, Exception e)
+        {
+            w.Failed = true;
+            Log.Error("Could not load game track '" + w.Spec + "' (" + w.Address + ") - left out of the pool.", e);
+        }
+
+        // For mo_status.
+        public static string Describe()
+        {
+            if (_bySpec.Count == 0) return "none";
+            return string.Join(", ", _bySpec.Values.Select(w => w.Spec + (w.Ready ? "" : w.Failed ? " (failed)" : " (loading)")).ToArray());
+        }
+
+        // For mo_vanilla: every track and music set the loaded catalogs know (the game's and mods').
+        public static string ListAll()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append("Game music you can name in vanilla.txt (short names work: the Campaign/Music/ or Music/ part may be left out):\n");
+            foreach (string label in new[] { "MusicTrack", "MusicSet" })
+            {
+                var keys = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                var h = Addressables.LoadResourceLocationsAsync(label);
+                try
+                {
+                    IList<IResourceLocation> locs = h.WaitForCompletion();
+                    if (locs != null) foreach (var l in locs) keys.Add(l.PrimaryKey);
+                }
+                finally { Addressables.Release(h); }
+                sb.Append(label == "MusicTrack" ? "Tracks: " : "Music sets (add :Hunt, :Fight or :Recovery): ");
+                sb.Append(keys.Count == 0 ? "(none)" : string.Join(", ", keys.ToArray()));
+                sb.Append("\n");
+            }
+            return sb.ToString().TrimEnd();
+        }
+    }
+
     // ------------------------------------------------------------------ shuffle bag for one folder
     internal class Bag
     {
@@ -345,12 +667,13 @@ namespace MusicOverride
         public MusicTrack Pick(MusicTrack vanilla)
         {
             var all = new List<MusicTrack>();
-            foreach (var t in Tracks) if (t.Ready) all.Add(t);
+            foreach (var t in Tracks) if (t.Ready) all.Add(Unwrap(t, vanilla));
+            all = all.Distinct().ToList();                   // the same game track named twice counts once
             if (all.Count == 0) return null;                 // nothing usable: caller keeps vanilla
 
             if (Mixed && vanilla != null)
             {
-                if (VanillaPercent <= 0) all.Add(vanilla);   // equal share
+                if (VanillaPercent <= 0) { if (!all.Contains(vanilla)) all.Add(vanilla); }   // equal share
                 else if (_last != vanilla && UnityEngine.Random.Range(0f, 100f) < VanillaPercent)
                 { _last = vanilla; return vanilla; }         // weighted: vanilla never twice in a row
             }
@@ -366,6 +689,16 @@ namespace MusicOverride
             _played.Add(pick);
             _last = pick;
             return pick;
+        }
+
+        // A vanilla.txt entry plays through its shared wrapper; if it names the very track the game
+        // asked for, the game's own object is returned (two objects must never drive the same track).
+        private static MusicTrack Unwrap(UserTrack t, MusicTrack vanilla)
+        {
+            var r = t as VanillaRefTrack;
+            if (r == null) return t;
+            if (vanilla != null && r.Inner == vanilla) return vanilla;
+            return r.Canonical ?? r;
         }
     }
 
@@ -599,6 +932,15 @@ namespace MusicOverride
                 "  Create an empty file named mixed.txt in a folder: vanilla is one more entry in the random pool.\n" +
                 "  Put a number in mixed.txt (e.g. 30): vanilla plays about that % of the time.\n" +
                 "\n" +
+                "GAME TRACKS (also campaign music)\n" +
+                "  Create a file named vanilla.txt in a folder and write one game track per line, e.g.\n" +
+                "    ss-battle            (Seven Sisters battle music from the campaign)\n" +
+                "    tbr-post\n" +
+                "    fl-skirmish:Fight    (the Fight part of a music set: Hunt, Fight or Recovery)\n" +
+                "    ss-battle in order   (intro once, then its parts in order and looping; the game picks them at random)\n" +
+                "  Each line is one more entry in the random pool, like a file. Lines starting with # are ignored.\n" +
+                "  The console command mo_vanilla lists every name. Works with mixed.txt, packs and files.\n" +
+                "\n" +
                 "SEQUENCE PACKS (a track cut into parts)\n" +
                 "  Make a subfolder inside a track folder (any name except Ahead / Behind / Close).\n" +
                 "  Its files play in name order (a2 before a10). A file with 'intro' or 'start' in its name\n" +
@@ -771,6 +1113,9 @@ namespace MusicOverride
                 ClipMusicTrack c = GetClip(f, host);
                 if (c != null) bag.Tracks.Add(c);
             }
+
+            string refs = Path.Combine(dir, VanillaRefs.FileName);
+            if (File.Exists(refs)) bag.Tracks.AddRange(VanillaRefs.ReadFile(refs).Cast<UserTrack>());
 
             foreach (string sd in Directory.GetDirectories(dir))
             {
@@ -970,7 +1315,12 @@ namespace MusicOverride
                 c.Queued = true;
                 _queue.Enqueue(new KeyValuePair<ClipMusicTrack, AudioType>(c, c.Type));
             }
-            if (!_loading && _queue.Count > 0) { _loading = true; host.StartCoroutine(Drain()); }
+            if (!_loading && _queue.Count > 0)
+            {
+                _loading = true;
+                try { host.StartCoroutine(Drain()); }
+                catch (Exception) { _loading = false; throw; }   // e.g. host disabled: let the next scan try again
+            }
         }
 
         // Clips load one at a time, so a big library does not spike memory and disk at startup.
@@ -978,20 +1328,47 @@ namespace MusicOverride
             new Queue<KeyValuePair<ClipMusicTrack, AudioType>>();
         private static bool _loading;
 
+        // An error in one file must not stop the queue: each LoadClip step runs inside try/catch
+        // (C# does not allow "yield" inside a try that has a catch, so the steps are driven by hand),
+        // and the finally always clears _loading, so a later Commit can start a new Drain.
         private static IEnumerator Drain()
         {
-            while (_queue.Count > 0)
+            try
             {
-                var kv = _queue.Dequeue();
-                if (kv.Key == null || kv.Key.Dead) continue;
-                yield return LoadClip(kv.Key, kv.Value);
+                while (_queue.Count > 0)
+                {
+                    var kv = _queue.Dequeue();
+                    if (kv.Key == null || kv.Key.Dead) continue;
+                    IEnumerator load = LoadClip(kv.Key, kv.Value);
+                    while (true)
+                    {
+                        object step;
+                        try
+                        {
+                            if (!load.MoveNext()) break;
+                            step = load.Current;
+                        }
+                        catch (Exception e)
+                        {
+                            string file = kv.Key != null ? kv.Key.FilePath : "?";
+                            Log.Error("Loading " + file + " failed - file skipped, the other files keep loading.", e);
+                            break;
+                        }
+                        yield return step;
+                    }
+                }
             }
-            _loading = false;
-            int ok = 0;
-            long bytes = 0;
-            foreach (var t in _byPath.Values) if (t.Ready) { ok++; bytes += t.Bytes; }
-            Log.Info("Clip loading finished: " + ok + " of " + _byPath.Count + " files ready (about "
-                     + (bytes / 1048576) + " MB of files kept in memory).");
+            finally { _loading = false; }
+
+            try
+            {
+                int ok = 0;
+                long bytes = 0;
+                foreach (var t in _byPath.Values) if (t != null && t.Ready) { ok++; bytes += t.Bytes; }
+                Log.Info("Clip loading finished: " + ok + " of " + _byPath.Count + " files ready (about "
+                         + (bytes / 1048576) + " MB of files kept in memory).");
+            }
+            catch (Exception e) { Log.Error("Clip loading summary failed.", e); }
         }
 
         // Streams the file first (long tracks are not decoded fully). If the engine cannot create the
@@ -1323,6 +1700,7 @@ namespace MusicOverride
                    "  mo_status                scores, situation, what is playing, folders with files\n" +
                    "  mo_rescan                reload the music folders now\n" +
                    "  mo_tracks                track names the game has asked for so far (= folder names)\n" +
+                   "  mo_vanilla               game music names you can use in vanilla.txt\n" +
                    "Current: " + (Situation.Forced.HasValue ? "forced " + Situation.Forced.Value : "automatic");
         }
 
@@ -1385,8 +1763,16 @@ namespace MusicOverride
                        "Match faction: " + MatchWatcher.Describe() + "\n" +
                        "Folders: " + Library.Describe() + "\n" +
                        "Mods shipping music: " + Library.ModSources + "\n" +
+                       "Game tracks (vanilla.txt): " + VanillaRefs.Describe() + "\n" +
                        "Path: " + Settings.Root;
             }
+            catch (Exception e) { return "Error: " + e.Message; }
+        }
+
+        [QFSW.QC.Command("mo_vanilla")]
+        public static string Vanilla()
+        {
+            try { return VanillaRefs.ListAll(); }
             catch (Exception e) { return "Error: " + e.Message; }
         }
 

@@ -13,6 +13,7 @@ namespace MultiLock.Server
         private sealed class Holder
         {
             public bool OptedIn;
+            public bool HullMarked;
             public List<HullComponent> Modules;
             public ShipLockState State;
         }
@@ -20,7 +21,7 @@ namespace MultiLock.Server
         private static readonly ConditionalWeakTable<ShipController, Holder> _ships =
             new ConditionalWeakTable<ShipController, Holder>();
 
-        /// <summary>True if the ship carries a component with MultiLockMarker. Works on server and clients.</summary>
+        /// <summary>True if the hull or a fitted module carries MultiLockMarker. Works on server and clients.</summary>
         public static bool IsOptedIn(ShipController ship)
         {
             Holder h = GetHolder(ship);
@@ -35,7 +36,7 @@ namespace MultiLock.Server
                 return null;
 
             if (h.State == null)
-                h.State = new ShipLockState(ship, h.Modules);
+                h.State = new ShipLockState(ship, h.Modules, h.HullMarked);
             return h.State;
         }
 
@@ -51,13 +52,17 @@ namespace MultiLock.Server
             if (ship.Ship == null || ship.Ship.Hull == null)
                 return null;
 
+            // Marker on the hull prefab root: always on, the fitted modules don't matter.
+            bool hullMarked = ship.Ship.Hull.GetComponent<MultiLockMarker>() != null;
+
             var modules = new List<HullComponent>();
             IReadOnlyList<HullComponent> components = ship.Ship.Hull.AllComponents;
 
             // Components not set up yet: don't cache a "no", try again later.
-            if (components == null || components.Count == 0)
+            if (!hullMarked && (components == null || components.Count == 0))
                 return null;
 
+            if (components != null)
             {
                 for (int i = 0; i < components.Count; i++)
                 {
@@ -67,12 +72,14 @@ namespace MultiLock.Server
                 }
             }
 
-            bool optedIn = modules.Count > 0;
-            var holder = new Holder { OptedIn = optedIn, Modules = modules };
+            bool optedIn = hullMarked || modules.Count > 0;
+            var holder = new Holder { OptedIn = optedIn, HullMarked = hullMarked, Modules = modules };
             _ships.Add(ship, holder);
 
             if (optedIn)
-                MLLog.Info($"Ship '{ship.ShipName}' has the multi-lock module.");
+                MLLog.Info(hullMarked
+                    ? $"Ship '{ship.ShipName}' has multi-lock on its hull (always on)."
+                    : $"Ship '{ship.ShipName}' has the multi-lock module.");
 
             return holder;
         }

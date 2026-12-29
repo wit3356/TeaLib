@@ -626,8 +626,14 @@ namespace AndrakeWireSeeker
         {
             if (!NetworkClient.active) return; // never on a headless server
 
+            // Own team always sees its wires. Everyone else (enemies, spectators) only if the
+            // descriptor allows it AND the missile itself is visible to this player
+            // (vanilla Missile.IsVisible, from TargetableLookaheadMunition), so the line never
+            // reveals a missile the player has not detected.
+            bool ownTeam = OwnedBy != null && OwnedBy.IsOnLocalPlayerTeam;
+            ModularMissile missile = Missile;
             bool allowed = _launched && _desc != null && _desc.WireMaterial != null
-                           && (_desc.ShowWireToEnemies || (OwnedBy != null && OwnedBy.IsOnLocalPlayerTeam));
+                           && (ownTeam || (_desc.ShowWireToEnemies && missile != null && missile.IsVisible));
             if (!allowed)
             {
                 _lineShownLastFrame = false;

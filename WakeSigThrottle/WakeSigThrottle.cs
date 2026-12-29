@@ -29,8 +29,8 @@ namespace ThrottleWakeSignature
         [Tooltip("Flank speed. Vanilla is 0.33 (+33%). On this hull it replaces vanilla's Flank modifier.")]
         public float Flank = 0.33f;
 
-        [Tooltip("Label of the wake modifier in the stat breakdown (all throttle settings use this one modifier). Empty = vanilla 'Flank Speed' label.")]
-        public string ModifierLabel = "Throttle";
+        [Tooltip("Label of the wake modifier in the stat breakdown (all throttle settings use this one modifier). Use a localization token with English fallback: $ANDRAKE_..|English text|. Empty = vanilla 'Flank Speed' label.")]
+        public string ModifierLabel = "$ANDRAKE_WAKESIG_THROTTLE|Throttle|";
 
         [Header("Fading (this hull only)")]
         [Tooltip("Seconds for the modifier to fade to a new, lower value (e.g. leaving Flank, going to FQ). 0 = instant (vanilla behaviour). The tooltip shows the fading percentage.")]

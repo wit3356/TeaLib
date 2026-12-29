@@ -52,8 +52,8 @@ namespace CustomEwarComponent
             }
         }
 
-        // The effect was returned to the pool (CompleteRepool -> SetActive(false)).
-        private void OnDisable()
+        /// <summary>Removes the override (vanilla colour again). Safe to call any time.</summary>
+        public void Clear()
         {
             if (_renderers == null)
                 return;
@@ -63,5 +63,8 @@ namespace CustomEwarComponent
                     r.SetPropertyBlock(null);
             }
         }
+
+        // The effect was returned to the pool (CompleteRepool -> SetActive(false)).
+        private void OnDisable() => Clear();
     }
 }

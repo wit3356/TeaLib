@@ -6,6 +6,7 @@ using Game.Orders.Tasks;
 using Game.Sensors;
 using Game.Units;
 using HarmonyLib;
+using MultiLock.Server;
 using Ships;
 using UnityEngine;
 
@@ -17,16 +18,19 @@ namespace MultiLock.Client
     ///  - the lock order (synced order list) and its target track,
     ///  - the track mode (Locked = some radar holds it, same check as the target diamond),
     ///  - SensorTurretComponent._targetTrack (set on every client by vanilla's RpcPointSensorTurretAtTrack).
-    /// "Can't lock" = a turreted radar of the ship has been aimed at the target for CantLockAfter seconds and the
-    /// track is still not Locked (jamming / stealth / blocked line of sight). Internal radars send no aim RPC.
+    /// "Can't lock" = a turreted radar of the ship has had the target inside its cone for CantLockAfter seconds and the
+    /// track is still not Locked (jamming / stealth / blocked line of sight), or the radar was ordered onto the target
+    /// but could not turn to it within ConeTimeout. While it is still turning the lock is "waiting". Internal radars send no aim RPC.
     /// </summary>
     internal static class LockObserver
     {
         /// <summary>
-        /// Seconds a radar must be aimed at the target without a lock before it counts as "can't lock"
+        /// Seconds a radar must have the target inside its cone without a lock before it counts as "can't lock"
         /// (orange line + chat report). Display only; the server's own verification time is separate.
         /// </summary>
         public const float CantLockAfter = 4f;
+        /// <summary>Same limit as the server: a radar that still can't get the target into its cone.</summary>
+        private const float ConeTimeout = 16f;
         private const float StateForgetAfter = 5f;
 
         public enum State
@@ -42,16 +46,20 @@ namespace MultiLock.Client
         private static readonly AccessTools.FieldRef<SensorTurretComponent, ITrack> TurretTargetRef =
             AccessTools.FieldRefAccess<SensorTurretComponent, ITrack>("_targetTrack");
 
+        private static readonly AccessTools.FieldRef<SensorTurretComponent, ActiveFireControlSensor> TurretPanelRef =
+            AccessTools.FieldRefAccess<SensorTurretComponent, ActiveFireControlSensor>("_sensorPanel");
+
         private static readonly ConditionalWeakTable<ShipController, List<SensorTurretComponent>> _turrets =
             new ConditionalWeakTable<ShipController, List<SensorTurretComponent>>();
 
         private sealed class AimState
         {
             public float AimedSince;
+            public float ConeSince = -1f; // target inside an aimed radar's cone since (-1 = still turning)
             public float LastSeen;
         }
 
-        // Per lock order key: since when a radar is aimed at its target without the track being Locked.
+        // Per lock order key: since when a radar is ordered onto its target, and has it in its cone, without the track being Locked.
         private static readonly Dictionary<string, AimState> _aim = new Dictionary<string, AimState>();
 
         public static ITrack GetTarget(LockTargetTask task) => TaskTargetRef(task);
@@ -72,7 +80,7 @@ namespace MultiLock.Client
                     return State.Held;
                 }
 
-                if (key == null || !AnyTurretAimedAt(ship, targetId))
+                if (key == null || !AnyTurretAimedAt(ship, target, targetId, out bool inCone))
                 {
                     if (key != null)
                         _aim.Remove(key);
@@ -87,7 +95,15 @@ namespace MultiLock.Client
                 }
                 state.LastSeen = now;
 
-                return now - state.AimedSince >= CantLockAfter ? State.CantLock : State.Waiting;
+                if (!inCone)
+                {
+                    state.ConeSince = -1f;
+                    return now - state.AimedSince >= ConeTimeout ? State.CantLock : State.Waiting;
+                }
+
+                if (state.ConeSince < 0f)
+                    state.ConeSince = now;
+                return now - state.ConeSince >= CantLockAfter ? State.CantLock : State.Waiting;
             }
             catch (Exception)
             {
@@ -106,18 +122,29 @@ namespace MultiLock.Client
                 _aim.Remove(key);
         }
 
-        private static bool AnyTurretAimedAt(ShipController ship, TrackIdentifier targetId)
+        /// <summary>True if a radar is ordered onto the target. inCone = one of those radars has turned far enough to see it.</summary>
+        private static bool AnyTurretAimedAt(ShipController ship, ITrack target, TrackIdentifier targetId, out bool inCone)
         {
+            inCone = false;
+            bool any = false;
             foreach (SensorTurretComponent turret in GetTurrets(ship))
             {
                 if (turret == null)
                     continue;
 
                 ITrack aimed = TurretTargetRef(turret);
-                if (aimed != null && aimed.ID == targetId)
+                if (aimed == null || aimed.ID != targetId)
+                    continue;
+
+                any = true;
+                ActiveFireControlSensor panel = TurretPanelRef(turret);
+                if (panel == null || SensorProbe.IsInCone(panel, (target ?? aimed).TruePosition))
+                {
+                    inCone = true;
                     return true;
+                }
             }
-            return false;
+            return any;
         }
 
         private static List<SensorTurretComponent> GetTurrets(ShipController ship)

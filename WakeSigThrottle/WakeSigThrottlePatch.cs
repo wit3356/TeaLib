@@ -5,6 +5,7 @@ using HarmonyLib;
 using Ships;
 using UnityEngine;
 using Utility;
+using Utility.Localization;
 
 namespace ThrottleWakeSignature
 {
@@ -28,7 +29,7 @@ namespace ThrottleWakeSignature
     internal static class WakeSigThrottlePatch
     {
         // Set to false once everything works.
-        internal const bool DebugLog = true;
+        internal const bool DebugLog = false;
 
         internal const string WakeStat = "hull-sigpower-wake";
 
@@ -137,29 +138,37 @@ namespace ThrottleWakeSignature
 
             if (state.Settings != null)
             {
+                // Label: "$TOKEN|English|" or plain text from the prefab; empty = vanilla Flank label.
                 string label = string.IsNullOrEmpty(state.Settings.ModifierLabel)
                     ? "$SHIPSTAT_MOD_FLANKSPEED"
                     : state.Settings.ModifierLabel;
-                state.Source = new FreeModifierSource(label, new StatModifier(WakeStat, 0f, 0f));
+                state.Source = new FreeModifierSource(label.Localize(), new StatModifier(WakeStat, 0f, 0f));
 
-                // Our modifier replaces vanilla's Flank modifier on this hull.
-                hull.StatSigpowerWake.RemoveModifier(FlankMod(controller));
-
-                TrailingPassiveSignature wake = WakeSig(controller);
-                if (wake != null)
-                    ByWake.Add(wake, state);
-                ByHull.Add(hull, state);
-
-                // Apply the current throttle's value right away, without fading.
+                // Current throttle's target, applied below without fading.
                 float now = Time.time;
                 float target = GetValue(state.Settings, Throttle(controller));
                 state.Applied = 0f;
                 state.From = state.To = target;
                 state.Start = state.LastApplyTime = now;
                 state.Duration = 0f;
-                Apply(state, now);
             }
+
+            // Register BEFORE anything below raises stat/ship events, so a re-entrant call
+            // (an event handler reaching UpdateFlankWakeModifier) finds this state instead of
+            // creating a second one and hitting "key already exists" in the tables.
             States.Add(controller, state);
+            if (state.Settings == null)
+                return state;
+
+            TrailingPassiveSignature wake = WakeSig(controller);
+            if (wake != null)
+                ByWake.Add(wake, state);
+            ByHull.Add(hull, state);
+
+            // Our modifier replaces vanilla's Flank modifier on this hull.
+            hull.StatSigpowerWake.RemoveModifier(FlankMod(controller));
+
+            Apply(state, Time.time);
             return state;
         }
 
@@ -219,7 +228,8 @@ namespace ThrottleWakeSignature
             }
             state.Applied = value;
 
-            SigChangedEvent(state.Controller)?.Invoke(state.Controller);
+            // Same as vanilla: each listener runs in its own try/catch (Utility.EventHelpers).
+            SigChangedEvent(state.Controller).SafeInvokeEvent(state.Controller);
         }
 
     }

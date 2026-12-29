@@ -88,6 +88,15 @@ using Utility;
  *    given (track or position). WeaponGroup.NeedsFacing needs FixedAiming.
  *  - Ship turns but never jams -> On Target Angle too small, Aim From
  *    pointing wrong way, out of Max Range, or friendly-fire/obstacle check.
+ *  - Light/hum flickers while the ship settles -> nose jitters across On Target
+ *    Angle. With Burst Duration 0 every off-target frame stops firing and the
+ *    next on-target frame spawns a NEW effect; vanilla only sweeps for targets
+ *    2 s after a spawn, so a flickering jammer may never jam. Widen On Target
+ *    Angle, or use Burst Duration > 0 (OffTarget does not stop a running burst).
+ *  - Ship turns on its own ~10 s after being hit (weapons free, no group has
+ *    an order) -> vanilla return fire (ShipController) auto-targets every EWar
+ *    group (turreted jammers get the same order; here it turns the ship).
+ *    EW-tab mode only. Untick Show In EWar Tab (WepType Fixed) to opt out.
  *  - Compile error on ITuneableEWar -> remove it from the class line and
  *    send the interface.
  * =====================================================================

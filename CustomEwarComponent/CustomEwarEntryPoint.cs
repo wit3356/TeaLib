@@ -28,22 +28,46 @@ namespace CustomEwarComponent
                 return;
             _patchAttempted = true;
 
+            // All-or-nothing per DLL: if anything goes wrong, every patch made with OUR id is
+            // removed again (UnpatchAll with our id only - other mods' patches are untouched).
+            Harmony harmony = null;
             try
             {
-                new Harmony(HarmonyId).PatchAll(typeof(CustomEwarEntryPoint).Assembly);
+                harmony = new Harmony(HarmonyId);
+                harmony.PatchAll(typeof(CustomEwarEntryPoint).Assembly);
 
                 var baseMethod = AccessTools.Method(typeof(ActiveEWarEffect), "CanSeeTarget", new Type[] { typeof(IEWarTarget) });
                 var info = baseMethod != null ? Harmony.GetPatchInfo(baseMethod) : null;
                 CurvedPatchActive = info != null && info.Prefixes.Any(p => p.owner == HarmonyId);
 
-                Debug.Log(CurvedPatchActive
-                    ? "[CustomEwarComponent] Harmony patches applied (curved jamming available)."
-                    : "[CustomEwarComponent] CanSeeTarget patch not found - curved jamming disabled, jammers use normal cones.");
+                if (!CurvedPatchActive)
+                {
+                    TryUnpatchAll(harmony);
+                    Debug.LogWarning("[CustomEwarComponent] CanSeeTarget patch not found - all patches of this DLL removed, curved jamming disabled, jammers use normal cones.");
+                    return;
+                }
+
+                Debug.Log("[CustomEwarComponent] Harmony patches applied (curved jamming available).");
             }
             catch (Exception ex)
             {
                 CurvedPatchActive = false;
-                Debug.LogError("[CustomEwarComponent] Harmony patching failed - curved jamming disabled, jammers use normal cones.\n" + ex);
+                TryUnpatchAll(harmony);
+                Debug.LogError("[CustomEwarComponent] Harmony patching failed - all patches of this DLL removed, curved jamming disabled, jammers use normal cones.\n" + ex);
+            }
+        }
+
+        private static void TryUnpatchAll(Harmony harmony)
+        {
+            if (harmony == null)
+                return;
+            try
+            {
+                harmony.UnpatchAll(HarmonyId); // our id only
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError("[CustomEwarComponent] UnpatchAll failed.\n" + ex);
             }
         }
 

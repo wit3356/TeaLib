@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using Game.EWar;
 using Mirror;
 using Munitions;
@@ -38,6 +39,10 @@ using Utility; // NetworkPoolable
  *     Light's Intensity to the value wanted WHILE FIRING; the script turns the
  *     Light component off when idle (untick it in the prefab too so it starts
  *     dark). Light Fade In/Out in seconds (0 = instant).
+ *  5c. Firing objects (optional): drag GameObjects into Firing Objects, e.g. a glare
+ *     billboard (ParticleSystem, 1 particle, billboard, additive unlit material).
+ *     Untick them in the prefab; the script switches them on while firing and off
+ *     when it stops (instant, no fade). Clients only, never on a dedicated server.
  *  6. Curved area (optional):
  *     - tick Curved Area
  *     - Curve A + Curve Exponent: half-width y at distance x is y = (A*x)^Exponent,
@@ -60,6 +65,15 @@ using Utility; // NetworkPoolable
  *       negative jamming power where the curve exceeds it near the ship.
  *     - Needs the mod's Harmony entry point (CustomEwarEntryPoint) + 0Harmony.dll.
  *       Player.log: "[CustomEwarComponent] Harmony patches applied ...".
+ *  7. Debug Refusal Tint (optional, TESTING ONLY): while firing, the map area turns
+ *     Debug Refusal Color when this machine shows the plain cone although Curved
+ *     Area is ticked (Edge Falloff != 0 on the effect, or Harmony patch missing).
+ *     For spectator screenshots when no logs are available.
+ *
+ *  CLIENT VISUALS ARE RE-CHECKED WHILE FIRING
+ *  - Tint and curve are re-checked every 0.25 s until the jammer stops, so a
+ *    late/missed match or a dropped curve heals itself without a re-fire.
+ *  - Each effect is claimed by one muzzle only (no two muzzles style one effect).
  *
  *  REBUILD: script change -> DLL rebuild; prefab values/clip -> bundle rebuild.
  * =====================================================================
@@ -95,6 +109,10 @@ namespace CustomEwarComponent
 
         [SerializeField]
         private float _lightFadeOutTime = 0.3f;
+
+        [Tooltip("GameObjects switched ON while the jammer is emitting and OFF when it stops (e.g. a glare billboard / particle). Leave them inactive in the prefab. Clients only.")]
+        [SerializeField]
+        private GameObject[] _firingObjects;
 
         [Header("Tactical map")]
         [SerializeField]
@@ -139,6 +157,14 @@ namespace CustomEwarComponent
         [SerializeField]
         private bool _curveMeshFlatShading = false;
 
+        [Header("Debug")]
+        [Tooltip("TESTING: while firing, colour the map area with Debug Refusal Color when this machine shows the plain cone although Curved Area is ticked.")]
+        [SerializeField]
+        private bool _debugRefusalTint = false;
+
+        [SerializeField]
+        private Color _debugRefusalColor = new Color(1f, 0.1f, 0.1f, 1f);
+
         /// <summary>True when this muzzle is set up for a curved area (read by FixedEWarComponent).</summary>
         public bool CurvedArea => _curvedArea;
 
@@ -147,10 +173,22 @@ namespace CustomEwarComponent
         private Coroutine _lightFade;
         private float[] _lightBaseIntensity;
 
-        // Remote clients: effect matched for the previous burst. During vanilla's 2-frame repool
-        // delay (NetworkPoolable.CoroutineRepoolNextFrame) it is still active, imbued by this ship
-        // and at the same spot, so it is skipped on the first searches.
-        private ActiveEWarEffect _lastMatchedEffect;
+        // True between FireEffect and StopFireEffect on this machine.
+        private bool _effectFiring;
+
+        // Remote clients: effect matched for the current burst (claimed by this muzzle).
+        private ActiveEWarEffect _matched;
+
+        // Remote clients: effect of the previous burst. During vanilla's 2-frame repool delay
+        // (NetworkPoolable.CoroutineRepoolNextFrame) it is still active, imbued by this ship and at
+        // the same spot, so it is skipped for a few frames after StopFireEffect.
+        private ActiveEWarEffect _retired;
+        private int _retiredFrame = -1000;
+        private const int RetiredSkipFrames = 6;
+
+        // Effects currently styled by some muzzle on this machine. Stops two muzzles of one ship
+        // from styling the same effect.
+        private static readonly HashSet<ActiveEWarEffect> _claimed = new HashSet<ActiveEWarEffect>();
 
         private static bool _loggedPatchMissing;
         private static bool _loggedOmni;
@@ -224,16 +262,26 @@ namespace CustomEwarComponent
         public override void FireEffect()
         {
             base.FireEffect();
+            if (!NetworkClient.active)
+                return; // dedicated server: no graphics or sound
             StartHum();
             SetFiringLights(true);
+            SetFiringObjects(true);
+            _effectFiring = true;
             StartEffectVisuals();
         }
 
         public override void StopFireEffect()
         {
             base.StopFireEffect();
+            if (!NetworkClient.active)
+                return;
             StopHum();
             SetFiringLights(false);
+            SetFiringObjects(false);
+            _effectFiring = false;
+            StopEffectVisuals();
+            ReleaseMatched(true);
             // No visual cleanup needed: on repool vanilla resets the mesh, then SetActive(false)
             // makes CurvedJamDisplay stop and JammerMapTint clear itself.
         }
@@ -242,23 +290,27 @@ namespace CustomEwarComponent
 
         private void StartEffectVisuals()
         {
+            StopEffectVisuals();
             if (!_overrideMapAreaColor && !_curvedArea)
                 return;
+            if (isActiveAndEnabled)
+                _visualRoutine = StartCoroutine(MaintainEffectVisuals());
+        }
 
+        private void StopEffectVisuals()
+        {
             if (_visualRoutine != null)
             {
                 StopCoroutine(_visualRoutine);
                 _visualRoutine = null;
             }
-            if (isActiveAndEnabled)
-                _visualRoutine = StartCoroutine(ApplyEffectVisuals());
         }
 
-        // Frames to wait between retries: searches happen on frames 0, 1, 2, 4, 8, 16 (max 6).
-        private static readonly int[] _retryWaits = { 1, 1, 2, 4, 8 };
-
-        // Attempts 0-2 = frames 0-2: the previous burst's effect may still be in its 2-frame repool delay.
-        private const int SkipPreviousAttempts = 3;
+        // First checks on frames 0, 1, 2, 4, 8 (effect normally exists already), then every
+        // RecheckInterval seconds until StopFireEffect. Each check is idempotent and cheap once
+        // matched (no scene search), so a missed match or a dropped curve heals itself.
+        private static readonly int[] _quickWaits = { 1, 1, 2, 4 };
+        private const float RecheckInterval = 0.25f;
 
         private bool IsShownOnThisMachine()
         {
@@ -280,7 +332,7 @@ namespace CustomEwarComponent
             }
         }
 
-        private IEnumerator ApplyEffectVisuals()
+        private IEnumerator MaintainEffectVisuals()
         {
             // Enemy jammer: tint/curve would be invisible here anyway -> no searching at all.
             if (!IsShownOnThisMachine())
@@ -289,62 +341,130 @@ namespace CustomEwarComponent
                 yield break;
             }
 
-            ActiveEWarEffect effect = null;
-
-            // Effect + its display normally exist already (unpool/imbue/params RPCs arrive first on the
-            // same reliable channel), so usually the first attempt succeeds. Back off if not found.
-            for (int attempt = 0; attempt <= _retryWaits.Length; attempt++)
+            int quick = 0;
+            while (_effectFiring)
             {
-                if (NetworkServer.active && _followingInstance != null)
-                    effect = _followingInstance as ActiveEWarEffect; // host / server: exact instance
+                EnsureEffectVisuals();
+
+                if (quick < _quickWaits.Length)
+                {
+                    for (int w = 0; w < _quickWaits[quick]; w++)
+                        yield return null;
+                    quick++;
+                }
                 else
-                    effect = FindOurEffect(attempt < SkipPreviousAttempts ? _lastMatchedEffect : null);
+                {
+                    yield return new WaitForSeconds(RecheckInterval);
+                }
+            }
+            _visualRoutine = null;
+        }
 
-                if (effect != null)
-                    break;
-
-                if (attempt == _retryWaits.Length)
-                    break;
-                for (int w = 0; w < _retryWaits[attempt]; w++)
-                    yield return null;
+        private void EnsureEffectVisuals()
+        {
+            ActiveEWarEffect effect;
+            if (NetworkServer.active)
+            {
+                effect = _followingInstance as ActiveEWarEffect; // host: exact instance
+            }
+            else
+            {
+                if (!IsStillValid(_matched))
+                {
+                    ReleaseMatched(false);
+                    _matched = FindOurEffect();
+                    if (_matched != null)
+                        _claimed.Add(_matched);
+                }
+                effect = _matched;
             }
 
-            _visualRoutine = null;
             if (effect == null)
-                yield break; // fail safe: vanilla look
+                return; // not found yet -> next check
 
-            _lastMatchedEffect = effect;
+            bool refused = false;
 
-            if (_overrideMapAreaColor)
-                ApplyMapTint(effect.gameObject);
-
-            // Curved map mesh. The helper keeps it applied even if the game builds the display later.
-            if (_curvedArea && CustomEwarEntryPoint.CurvedPatchActive && !(_weapon is OmnidirectionalEWarComponent))
+            if (_curvedArea && !(_weapon is OmnidirectionalEWarComponent))
             {
-                CurvedJamDisplay display = effect.GetComponent<CurvedJamDisplay>();
-                if (display == null)
-                    display = effect.gameObject.AddComponent<CurvedJamDisplay>();
-                display.Begin(effect, _curveA, _curveExponent, _curveMeshRings, _curveMeshSides, _curveMeshFlatShading);
+                if (!CustomEwarEntryPoint.CurvedPatchActive)
+                {
+                    refused = true;
+                }
+                else
+                {
+                    CurvedJamDisplay display = effect.GetComponent<CurvedJamDisplay>();
+                    if (display == null)
+                        display = effect.gameObject.AddComponent<CurvedJamDisplay>();
+                    // Not running = never started, stopped by a refusal, or reset by a repool.
+                    // Begin again: cheap (mesh cache), and heals a dropped curve.
+                    if (!display.IsRunning)
+                        display.Begin(effect, _curveA, _curveExponent, _curveMeshRings, _curveMeshSides, _curveMeshFlatShading);
+                    refused = display.Refused;
+                }
+            }
+
+            if (_debugRefusalTint && refused)
+                ApplyMapTint(effect.gameObject, _debugRefusalColor);
+            else if (_overrideMapAreaColor)
+                ApplyMapTint(effect.gameObject, _mapAreaColor);
+            else
+            {
+                JammerMapTint tint = effect.GetComponent<JammerMapTint>();
+                if (tint != null)
+                    tint.Clear(); // debug tint from an earlier check
             }
         }
 
-        private ActiveEWarEffect FindOurEffect(ActiveEWarEffect exclude)
+        // Once matched, keep the effect while it stays active and imbued by our ship.
+        // (Distance is not re-checked: the client copy may lag behind the muzzle.)
+        private bool IsStillValid(ActiveEWarEffect effect)
+        {
+            if (effect == null || !effect.gameObject.activeInHierarchy)
+                return false;
+            object by = effect.ImbuedBy;
+            return by != null && IsOurSource(by);
+        }
+
+        private bool IsOurSource(object by)
         {
             object platform = _weapon != null ? (object)_weapon.Platform : null;
             object imbuingSource = (_weapon?.Platform as ILaunchingPlatform)?.ImbuingSource;
-            if (platform == null && imbuingSource == null)
+            return (platform != null && by == platform) || (imbuingSource != null && by == imbuingSource);
+        }
+
+        private void ReleaseMatched(bool retire)
+        {
+            if (_matched == null)
+                return;
+            _claimed.Remove(_matched);
+            if (retire)
+            {
+                _retired = _matched;
+                _retiredFrame = Time.frameCount;
+            }
+            _matched = null;
+        }
+
+        private ActiveEWarEffect FindOurEffect()
+        {
+            if (_weapon == null || _weapon.Platform == null)
                 return null; // can't tell which ship is ours -> don't guess
+
+            _claimed.RemoveWhere(e => e == null || !e.gameObject.activeInHierarchy);
+            bool skipRetired = _retired != null && Time.frameCount - _retiredFrame <= RetiredSkipFrames;
 
             float bestSqr = _tintMatchDistance * _tintMatchDistance;
             ActiveEWarEffect best = null;
 
             foreach (ActiveEWarEffect effect in FindObjectsOfType<ActiveEWarEffect>())
             {
-                if (exclude != null && effect == exclude)
-                    continue; // previous burst's effect, possibly still being repooled
+                if (skipRetired && effect == _retired)
+                    continue; // previous burst's effect, still in its repool delay
+                if (_claimed.Contains(effect))
+                    continue; // styled by another muzzle
 
                 object by = effect.ImbuedBy;
-                if (by == null || (by != platform && by != imbuingSource))
+                if (by == null || !IsOurSource(by))
                     continue; // not imbued yet, or another ship's effect
 
                 float sqr = (effect.transform.position - transform.position).sqrMagnitude;
@@ -357,14 +477,28 @@ namespace CustomEwarComponent
             return best;
         }
 
-        private void ApplyMapTint(GameObject effectObject)
+        private static void ApplyMapTint(GameObject effectObject, Color color)
         {
             if (effectObject == null)
                 return;
             JammerMapTint tint = effectObject.GetComponent<JammerMapTint>();
             if (tint == null)
                 tint = effectObject.AddComponent<JammerMapTint>();
-            tint.Apply(_mapAreaColor);
+            tint.Apply(color);
+        }
+
+        // ------------------------------------------------------------------ firing objects
+
+        private void SetFiringObjects(bool on)
+        {
+            if (_firingObjects == null)
+                return;
+            for (int i = 0; i < _firingObjects.Length; i++)
+            {
+                GameObject go = _firingObjects[i];
+                if (go != null && go.activeSelf != on)
+                    go.SetActive(on);
+            }
         }
 
         // ------------------------------------------------------------------ firing lights
@@ -531,9 +665,14 @@ namespace CustomEwarComponent
             if (_humSource != null)
                 _humSource.Stop();
             LightsOffImmediate();
+            // Firing objects are not touched here: changing child active state while the
+            // hierarchy is being deactivated makes Unity log an error. They are switched off
+            // by StopFireEffect and on again by the next FireEffect.
             _fade = null;
             _visualRoutine = null;
             _lightFade = null;
+            _effectFiring = false;
+            ReleaseMatched(false);
         }
     }
 }

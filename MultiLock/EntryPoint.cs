@@ -5,15 +5,14 @@ using Modding;
 namespace MultiLock
 {
     /// <summary>
-    /// Mod entry point. Verify the interface name/methods in dotPeek (namespace Modding):
-    /// expected IModEntryPoint with PreLoad() and PostLoad().
+    /// Mod entry point (Modding.IModEntryPoint: PreLoad(), PostLoad(); verified in the decompile).
     /// </summary>
     public class EntryPoint : IModEntryPoint
     {
         public const string HarmonyId = "andrake.multilock";
 
         /// <summary>Changes with every delivered code update, so the log shows which build is running.</summary>
-        public const string BuildTag = "2026-11-29a";
+        public const string BuildTag = "2026-12-27a";
         private static bool _loaded;
 
         public void PreLoad()
@@ -33,7 +32,9 @@ namespace MultiLock
                 MLLog.Info($"Loading MultiLock {modVersion} build {BuildTag} (Harmony {harmonyVersion}).");
 
                 Settings.Load();
-                Patcher.ApplyAll(new Harmony(HarmonyId));
+                if (!Patcher.ApplyAll(new Harmony(HarmonyId)))
+                    return; // all-or-nothing: nothing of ours is patched, the error is already logged
+
                 ConsoleCommands.TryRegister(force: true);
 
                 MLLog.Info("Loaded.");

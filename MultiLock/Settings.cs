@@ -36,9 +36,9 @@ namespace MultiLock
         // ---- Officer lock reports in chat (also gated by Features.AllowLockReports) ----
         private const string PrefsReports = "MultiLock.LockReports";
         private static string _cfgReports;   // "off" / "chat" / "box" / "both"
-        private const string DefaultReports = "box";
+        private const string DefaultReports = "off"; // shipped off; players turn it on with multilock_reports or MultiLock.cfg
         public static bool ReportsToChat { get; private set; }
-        public static bool ReportsToBox { get; private set; } = true;
+        public static bool ReportsToBox { get; private set; }
         public static string ReportsSource { get; private set; } = "default";
 
         // "Lock achieved" for every lock (true) or only after an "unable" report (false).

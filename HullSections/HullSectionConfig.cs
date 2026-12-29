@@ -8,8 +8,10 @@
 //     SecondaryStructure (RandomModularHull.SecondaryStructureConfig[] {string Key; int Segment; int SnapPoint}),
 //     Color HullTint, Vector3 TextureVariation.
 //   ModularHullPrimaryStructure.LoadConfiguration reads config.Dressing.Length -> Dressing must never be null.
-//   BuildSecondaryStructure indexes SuperstructurePoints[SnapPoint] without a bounds check -> SnapPoint is always 0
-//     here (one snap point per section, Wit's rule).
+//   BuildSecondaryStructure indexes SuperstructurePoints[SnapPoint] without a bounds check -> Repair() drops
+//     a tower whose segment / snap point doesn't exist. New towers always use SnapPoint 0 (one snap point per section).
+//   ModularHullPrimaryStructure._key defaults to Guid.NewGuid(); BuildPrimaryStructure picks FirstOrDefault by key,
+//     and SelectRandom (UnityEngine.Random) when no key matches -> Repair() maps unknown keys to the first entry.
 //
 // We never change vanilla's format: the result is a normal RandomHullConfiguration, saved in the fleet / ship XML
 // exactly like the Marauder's, and sent to clients inside the ship XML by vanilla.
@@ -75,11 +77,10 @@ namespace AndrakeHullSections
         {
             // One dressing entry per ModularHullDressing in the prefab, all set to option 0.
             // Same lookup and order as ModularHullPrimaryStructure.InitializeNewRandom / LoadConfiguration.
-            int dressingCount = prefab.GetComponentsInChildren<ModularHullDressing>(true).Length;
             return new ModularHullPrimaryStructure.SegmentConfiguration
             {
                 Key = prefab.Key,
-                Dressing = new int[dressingCount],
+                Dressing = new int[DressingCount(prefab)],
             };
         }
 
@@ -127,19 +128,108 @@ namespace AndrakeHullSections
             return copy;
         }
 
-        // Makes sure a config is safe to build: 3 primary entries, Dressing never null.
-        // Returns false when it can't be repaired (caller then uses the default).
-        public static bool Sanitize(RandomModularHull.RandomHullConfiguration config)
+        private static int DressingCount(ModularHullPrimaryStructure prefab)
+            => prefab.GetComponentsInChildren<ModularHullDressing>(true).Length;
+
+        // ModularHullPrimaryStructure.LoadConfiguration only calls Select() for the first Dressing.Length dressings;
+        // any dressing past that keeps ALL its options visible. So the array is padded with option 0 up to the
+        // prefab's dressing count. Longer arrays are fine (vanilla uses Mathf.Min).
+        private static int[] PadDressing(int[] dressing, int count)
         {
-            if (config == null || config.PrimaryStructure == null || config.PrimaryStructure.Length < 3) return false;
-            for (int i = 0; i < config.PrimaryStructure.Length; i++)
+            if (dressing == null) return new int[count];
+            if (dressing.Length >= count) return dressing;
+            int[] padded = new int[count];
+            Array.Copy(dressing, padded, dressing.Length);
+            return padded;
+        }
+
+        private static bool HasSnapPoint(ModularHullPrimaryStructure prefab, int snapPoint)
+        {
+            Transform[] points = prefab != null ? prefab.SuperstructurePoints : null;
+            return points != null && snapPoint >= 0 && snapPoint < points.Length && points[snapPoint] != null;
+        }
+
+        // Returns a repaired COPY of the config that every machine builds the same way, or null when it can't be
+        // repaired (caller then uses the default). Only prefab data is used, never randomness, so the server and
+        // every client get the identical result from the same input.
+        //   - Fewer than 3 primary entries -> null.
+        //   - Unknown section key -> first entry of that list (vanilla would pick a RANDOM piece per machine).
+        //   - Dressing null / too short -> padded with option 0.
+        //   - Tower with unknown key -> first tower (or dropped when the hull has none).
+        //   - Tower on a segment / snap point that doesn't exist (vanilla BuildSecondaryStructure has no bounds
+        //     check and would throw) -> dropped (Wit's rule: never moved to another section).
+        public static RandomModularHull.RandomHullConfiguration Repair(
+            RandomModularHull hull, SelectableHullSections helper, RandomModularHull.RandomHullConfiguration src)
+        {
+            if (hull == null || src == null || src.PrimaryStructure == null || src.PrimaryStructure.Length < 3) return null;
+            RandomModularHull.RandomHullConfiguration c = Clone(src);
+            c.PrimaryStructure = c.PrimaryStructure.Take(3).ToArray(); // vanilla only reads 0..2
+
+            ModularHullPrimaryStructure[] built = new ModularHullPrimaryStructure[3];
+            for (int i = 0; i < 3; i++)
             {
-                if (config.PrimaryStructure[i].Dressing == null)
-                    config.PrimaryStructure[i].Dressing = new int[0];
+                ModularHullPrimaryStructure[] options = GetSections(hull, (HullSectionSlot)i);
+                if (options.Length == 0) return null;
+                string key = c.PrimaryStructure[i].Key;
+                ModularHullPrimaryStructure prefab = options.FirstOrDefault(x => x.Key == key);
+                if (prefab == null)
+                {
+                    prefab = options[0];
+                    Debug.LogWarning($"[AndrakeHullSections] Hull '{hull.SaveKey}': no {(HullSectionSlot)i} section with key '{key}', using '{prefab.name}'.");
+                    c.PrimaryStructure[i] = MakeSegment(prefab);
+                }
+                else
+                {
+                    c.PrimaryStructure[i].Dressing = PadDressing(c.PrimaryStructure[i].Dressing, DressingCount(prefab));
+                }
+                built[i] = prefab;
             }
-            if (config.SecondaryStructure == null)
-                config.SecondaryStructure = new RandomModularHull.SecondaryStructureConfig[0];
-            return true;
+
+            ModularHullSecondaryStructure[] towers = GetTowers(hull);
+            List<RandomModularHull.SecondaryStructureConfig> kept = new List<RandomModularHull.SecondaryStructureConfig>();
+            foreach (RandomModularHull.SecondaryStructureConfig entry in c.SecondaryStructure ?? new RandomModularHull.SecondaryStructureConfig[0])
+            {
+                RandomModularHull.SecondaryStructureConfig s = entry;
+                if (!towers.Any(x => x.Key == s.Key))
+                {
+                    if (towers.Length == 0)
+                    {
+                        Debug.LogWarning($"[AndrakeHullSections] Hull '{hull.SaveKey}': tower '{s.Key}' dropped, the hull has no towers.");
+                        continue;
+                    }
+                    Debug.LogWarning($"[AndrakeHullSections] Hull '{hull.SaveKey}': no tower with key '{s.Key}', using '{towers[0].name}'.");
+                    s.Key = towers[0].Key;
+                }
+
+                // Wit's rule: a tower whose segment / snap point doesn't exist is dropped, never moved.
+                bool valid = s.Segment >= 0 && s.Segment < 3 && HasSnapPoint(built[s.Segment], s.SnapPoint);
+                if (!valid)
+                {
+                    Debug.LogWarning($"[AndrakeHullSections] Hull '{hull.SaveKey}': tower '{s.Key}' dropped, segment {s.Segment} snap point {s.SnapPoint} does not exist in this layout.");
+                    continue;
+                }
+                kept.Add(s);
+            }
+            c.SecondaryStructure = kept.ToArray();
+            return c;
+        }
+
+        // Logs once per hull type when two pieces share a key. Duplicating a prefab in Unity (Ctrl+D) copies the
+        // serialized _key, and vanilla always builds the FIRST piece with a key, so the copy could never be used.
+        private static readonly HashSet<string> _keysChecked = new HashSet<string>();
+
+        public static void CheckKeysOnce(RandomModularHull hull)
+        {
+            if (hull == null || !_keysChecked.Add(hull.SaveKey ?? "")) return;
+            List<(string key, string name)> all = new List<(string, string)>();
+            foreach (HullSectionSlot slot in new[] { HullSectionSlot.Bow, HullSectionSlot.Core, HullSectionSlot.Stern })
+                all.AddRange(GetSections(hull, slot).Select(x => (x.Key, slot + " " + x.name)));
+            all.AddRange(GetTowers(hull).Select(x => (x.Key, "Tower " + x.name)));
+
+            foreach ((string key, string name) empty in all.Where(x => string.IsNullOrEmpty(x.key)))
+                Debug.LogError($"[AndrakeHullSections] Hull '{hull.SaveKey}': piece '{empty.name}' has an empty key.");
+            foreach (IGrouping<string, (string key, string name)> dup in all.Where(x => !string.IsNullOrEmpty(x.key)).GroupBy(x => x.key).Where(g => g.Count() > 1))
+                Debug.LogError($"[AndrakeHullSections] Hull '{hull.SaveKey}': pieces {string.Join(", ", dup.Select(x => "'" + x.name + "'"))} share key '{dup.Key}'. Only the first can ever be built: give each piece its own key (new GUID) before saving ships with them.");
         }
 
         public static RandomModularHull.RandomHullConfiguration WithSection(

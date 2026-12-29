@@ -42,7 +42,7 @@ namespace AndrakeAreaEffects
         public LayerMask ShipLayers = 524801;
 
         [Tooltip("When the area is on. It always also needs its own ship to be in battle and not eliminated.")]
-        public ActiveCondition ActiveWhen = ActiveCondition.Functional;
+        public ActiveCondition ActiveWhen = ActiveCondition.DoingWork;
 
         [Header("Targets")]
         [Tooltip("The ship carrying this module.")]
@@ -58,7 +58,7 @@ namespace AndrakeAreaEffects
         public bool IncludeNeutral = false;
 
         [Header("Clients")]
-        [Tooltip("Clients use Radius x this, so a client never lacks an effect the server has (matters for the repair cap). 1 = same radius.")]
+        [Tooltip("Clients use Radius x this, so a client never lacks an effect the server has (stat buffs in the UI; the repair cap comes from the server). 1 = same radius.")]
         public float ClientRadiusMargin = 1.1f;
 
         private const float ClientTickInterval = 0.25f;

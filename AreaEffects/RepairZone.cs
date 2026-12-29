@@ -9,9 +9,10 @@
 //   - DCDispatcher.ForceUpdate()
 // The ship's own DC teams do the repairing, so health changes go through vanilla code.
 // Optionally refills DC locker restores, free or for supplies (server only; vanilla syncs the count).
-// Runs on every peer; only the server charges supplies and refills restores. Clients ignore supplies
-// (a client cap that is on too long is harmless, a missing one desyncs HP), and the area gives
-// clients a slightly larger radius for the same reason.
+// Runs on every peer; only the server charges supplies and refills restores.
+// The repair cap is decided by the server only and sent to every client (RepairCapSync), because part HP
+// on clients is clamped to / restored at the client's own cap. The speed bonus modifier is applied on every
+// peer like vanilla's (clients only use it for their UI).
 
 #nullable enable
 
@@ -73,13 +74,13 @@ namespace AndrakeAreaEffects
         string IModifierSource.SourceName => ZoneName;
 
         private const string RateStat = "damagecontrol-repairspeed";
-        private const string MaxRepairStatName = "hull-component-max-repair";
 
         // How the cap works (HullPart.MaxRepairedHP, not docked):
         //   limit = Max(threshold + bound, _repairFloor + bound), bound = MaxHealth * ComponentMaxRepair
         //   _repairFloor = lowest HP since the last undock.
-        // Heals are clamped to this limit on the server AND again on every client (CallRpcDoHeal),
-        // so clients must have the cap whenever the server does.
+        // Heals are clamped to this limit on the server AND again on every client (CallRpcDoHeal), and a
+        // restored part is set straight to it on every peer (CallRpcUnDestroy), so clients must have exactly
+        // the server's cap: RepairCapSync sends it.
         // We deliberately do NOT call HullPart.ResetRepairFloorFromCurrent on release (vanilla does on
         // undock): for a zone that would let ships gain another (zone - own) cap per enter/leave cycle.
 
@@ -87,14 +88,11 @@ namespace AndrakeAreaEffects
         {
             // Per-part HP at the last tick (-1 = destroyed), for supply charging.
             public readonly Dictionary<HullPart, float> PartHealth = new Dictionary<HullPart, float>();
-            public IReadOnlyStat? CapWeSet; // the exact stat object we put on the hull, if any
             public float RestoreTimer;
             public bool WaitingForRestoreSupply; // for logging only the change, not every tick
         }
 
         private AreaStacking _rateMode; // fixed at Awake so removal always matches how it was applied
-        private LiteralStatValue? _maxRepair;
-        private float _maxRepairBuiltFor = -1f;
 
         private readonly Dictionary<Ship, Tracked> _tracked = new Dictionary<Ship, Tracked>();
         private readonly Dictionary<string, float> _residuals = new Dictionary<string, float>();
@@ -116,6 +114,23 @@ namespace AndrakeAreaEffects
                 Debug.Log($"[RepairZone] {name}: repair supply = [{string.Join(", ", _supplyKeys)}], " +
                           $"restore supply = [{string.Join(", ", RestoreKeys)}], supply per restore = {SupplyPerRestore}, " +
                           $"seconds per restore = {SecondsPerRestore}");
+            }
+        }
+
+        private void Start()
+        {
+            // Fallback: the Harmony postfix normally registers this on connect, before any message arrives.
+            if (NetworkClient.active)
+            {
+                RepairCapSync.RegisterClientHandler();
+            }
+        }
+
+        private void Update()
+        {
+            if (RepairCapSync.PendingCount > 0)
+            {
+                RepairCapSync.ClientFlushPending();
             }
         }
 
@@ -174,15 +189,15 @@ namespace AndrakeAreaEffects
         protected override void OnTargetEnter(Ship ship)
         {
             Tracked tracked = new Tracked();
-            EnsureCap(ship, tracked);
+            RepairCapSync.ServerClaim(ship, this, CapValue); // server only; clients get it by message
             if (ComponentRepairRateBonus > 0f)
             {
                 StrongestModifiers.Apply(ship, this, new StatModifier(RateStat, 0f, Mathf.Clamp01(ComponentRepairRateBonus)), _rateMode);
             }
-            ship.Controller.DCDispatcher.ForceUpdate();
+            ForceDCUpdate(ship);
             SnapshotHealth(ship, tracked);
             _tracked[ship] = tracked;
-            Log(ship, $"entered zone (cap set: {tracked.CapWeSet != null})");
+            Log(ship, $"entered zone (cap {CapValue:F2})");
         }
 
         protected override void OnTargetTick(Ship ship, float elapsed)
@@ -192,15 +207,13 @@ namespace AndrakeAreaEffects
                 OnTargetEnter(ship);
                 return;
             }
-            // Vanilla clears the cap on any undock, even inside the zone; put ours back.
-            if (EnsureCap(ship, tracked))
-            {
-                ship.Controller.DCDispatcher.ForceUpdate();
-            }
             if (!NetworkServer.active)
             {
                 return;
             }
+            // Re-claim every tick: picks up an Inspector change and puts the cap back after vanilla
+            // clears it on undock. Does nothing (and sends nothing) when the ship already has it.
+            RepairCapSync.ServerClaim(ship, this, CapValue);
             if (IsPayer(ship))
             {
                 Charge(ship, tracked);
@@ -220,70 +233,30 @@ namespace AndrakeAreaEffects
             {
                 _payer.Remove(ship);
             }
-            _tracked.TryGetValue(ship, out Tracked tracked);
             _tracked.Remove(ship);
+            // Server: drop our claim; the best other zone's cap (if any) takes over in the same call.
+            RepairCapSync.ServerRelease(ship, this);
             StrongestModifiers.Unapply(ship, this, RateStat, _rateMode);
             if (ship == null)
             {
                 return;
             }
-            BaseHull hull = ship.Hull;
-            // Only clear the cap if it is still ours (not a shipyard's or another zone's).
-            if (hull != null && tracked?.CapWeSet != null && ReferenceEquals(hull.ComponentMaxRepair, tracked.CapWeSet))
-            {
-                hull.SetDockedStationRepairStat(null);
-            }
+            ForceDCUpdate(ship);
+            Log(ship, "left zone");
+        }
+
+        // ---------- repair cap ----------
+
+        private float CapValue => Mathf.Clamp01(ComponentMaxRepair);
+
+        // ShipController sets its DCDispatcher to null in its cleanup, so check before use.
+        private static void ForceDCUpdate(Ship ship)
+        {
             ShipController controller = ship.Controller;
             if (controller != null && controller.DCDispatcher != null)
             {
                 controller.DCDispatcher.ForceUpdate();
             }
-            Log(ship, "left zone");
-        }
-
-        // ---------- repair cap (mirrors StationDockingPoint) ----------
-
-        private IReadOnlyStat? ZoneCap
-        {
-            get
-            {
-                float value = Mathf.Clamp01(ComponentMaxRepair);
-                if (value <= 0f)
-                {
-                    return null;
-                }
-                if (_maxRepair == null || _maxRepairBuiltFor != value)
-                {
-                    _maxRepair = new LiteralStatValue(StatTable.GetStatInfo(MaxRepairStatName, out string _), value, 0f);
-                    _maxRepairBuiltFor = value;
-                }
-                return _maxRepair;
-            }
-        }
-
-        // Sets our cap on the hull if the ship isn't docked and ours is higher than whatever
-        // cap it currently has (its own stat, or another zone's). Returns true if it changed.
-        private bool EnsureCap(Ship ship, Tracked tracked)
-        {
-            IReadOnlyStat? cap = ZoneCap;
-            if (cap == null || ship.Controller.DockedWith != null)
-            {
-                return false;
-            }
-            IReadOnlyStat current = ship.Hull.ComponentMaxRepair;
-            if (ReferenceEquals(current, cap))
-            {
-                tracked.CapWeSet = cap;
-                return false;
-            }
-            float currentValue = current != null ? current.Value : 0f;
-            if (currentValue >= cap.Value)
-            {
-                return false; // ship already repairs at least this far; never lower it
-            }
-            ship.Hull.SetDockedStationRepairStat(cap);
-            tracked.CapWeSet = cap;
-            return true;
         }
 
         // ---------- one payer per ship ----------
@@ -408,7 +381,7 @@ namespace AndrakeAreaEffects
                 // Rebuild one directly with the same call vanilla's restore job uses
                 // (HullPart.UnDestroy -> RPC to all clients). It comes back at its repair limit.
                 toRebuild.UnDestroy();
-                ship.Controller.DCDispatcher.ForceUpdate(); // let DC see the working locker again
+                ForceDCUpdate(ship); // let DC see the working locker again
                 done = $"rebuilt destroyed {toRebuild.name}";
             }
             else

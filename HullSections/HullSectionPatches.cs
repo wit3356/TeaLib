@@ -58,22 +58,34 @@ namespace AndrakeHullSections
                 SelectableHullSections helper = __instance.GetComponent<SelectableHullSections>();
                 if (helper == null) return; // vanilla hull: leave it alone
 
-                RandomModularHull.RandomHullConfiguration given = config as RandomModularHull.RandomHullConfiguration;
-                if (given != null && HullSectionConfig.Sanitize(given)) return; // saved layout: vanilla builds it
+                HullSectionConfig.CheckKeysOnce(__instance);
 
-                RandomModularHull.RandomHullConfiguration pending = PendingHullConfig.TakeFor(__instance.SaveKey);
-                if (pending != null && HullSectionConfig.Sanitize(pending))
+                // Saved layout: a repaired copy is built (unknown keys, bad tower snap points and short dressing lists
+                // are fixed the same way on every machine; the caller's object is never changed).
+                RandomModularHull.RandomHullConfiguration repaired =
+                    HullSectionConfig.Repair(__instance, helper, config as RandomModularHull.RandomHullConfiguration);
+                if (repaired != null)
                 {
-                    config = pending;
+                    config = repaired;
                     return;
                 }
 
-                config = HullSectionConfig.BuildDefault(__instance, helper);
+                // Duplicate / template in the fleet editor: the source ship's layout.
+                repaired = HullSectionConfig.Repair(__instance, helper, PendingHullConfig.TakeFor(__instance.SaveKey));
+                if (repaired != null)
+                {
+                    config = repaired;
+                    return;
+                }
+
+                // New ship: fixed default layout (Repair drops the tower if its section has no snap point).
+                RandomModularHull.RandomHullConfiguration def = HullSectionConfig.BuildDefault(__instance, helper);
+                config = HullSectionConfig.Repair(__instance, helper, def) ?? def;
             }
             catch (Exception e)
             {
-                // Falling through leaves vanilla behaviour (random roll) - visible but never fatal.
-                Debug.LogError("[AndrakeHullSections] Could not set the hull layout, vanilla random layout used: " + e);
+                // Falling through leaves the config as it came in (vanilla builds it, random roll if null) - never fatal.
+                Debug.LogError("[AndrakeHullSections] Could not set the hull layout, vanilla handling used: " + e);
             }
         }
     }

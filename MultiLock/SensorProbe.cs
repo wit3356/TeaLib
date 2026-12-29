@@ -116,6 +116,26 @@ namespace MultiLock.Server
             return probe;
         }
 
+        private static readonly AccessTools.FieldRef<FireControlSensor, float> FovRef =
+            AccessTools.FieldRefAccess<FireControlSensor, float>("_fov");
+
+        /// <summary>
+        /// Same angle test vanilla uses in ActiveFireControlSensor.CanSeeSignature: the target must be within _fov
+        /// degrees of the panel's forward (_fov is measured to each side, so the cone is twice as wide).
+        /// </summary>
+        public static bool IsInCone(FireControlSensor panel, Vector3 targetPos)
+        {
+            Transform t = panel.transform;
+            return Vector3.Angle(t.forward, targetPos - t.position) <= FovRef(panel);
+        }
+
+        /// <summary>Fire-control radars: is the target inside the radar's cone right now? Other radars have no cone here (always true).</summary>
+        public bool HasInCone(Vector3 targetPos)
+        {
+            var panel = _inner as FireControlSensor;
+            return panel == null || IsInCone(panel, targetPos);
+        }
+
         private static float ReadStat(object owner, string fieldName)
         {
             try

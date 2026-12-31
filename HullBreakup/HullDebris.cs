@@ -43,6 +43,7 @@ namespace AndrakeHullBreakup
 
         private const float SleepThreshold = 0.000005f; // the slow drift must not count as standing still
         private const float MaxDepenetration = 2f;      // no catapult when a ship is already inside at the break
+        private const float DestroyDelay = 10f;         // seconds, must be longer than an explosion collects its targets
         private const float SpinUpTime = 2f;            // seconds until a stopped piece turns at its own speed again
 
         internal class Setup
@@ -219,8 +220,22 @@ namespace AndrakeHullBreakup
                 if (avoider.Key != null) _avoiderOwnVolume.SetValue(avoider.Key, avoider.Value);
             _switchedOff.Clear();
             _avoiders.Clear();
-            if (_root != null) UnityEngine.Object.Destroy(_root);
-            if (_coreShape != null) UnityEngine.Object.Destroy(_coreShape);
+            // Off now, destroyed later: vanilla's explosions (AOEExplosionEffectModule.CoroutineExplode) collect colliders for
+            // several fixed frames and then use them all without a check. A destroyed one ends the blast with an exception,
+            // before it has damaged the ships that come later in its list.
+            if (_root != null)
+            {
+                _root.SetActive(false);
+                UnityEngine.Object.Destroy(_root, DestroyDelay);
+                _root = null;
+            }
+            if (_coreShape != null)
+            {
+                // Only the collider: the ship above it may be in the middle of being switched off.
+                foreach (Collider collider in _coreShape.GetComponents<Collider>()) collider.enabled = false;
+                UnityEngine.Object.Destroy(_coreShape, DestroyDelay);
+                _coreShape = null;
+            }
             if (_wreck != null)
             {
                 _wreck.mass = _wreckMass;

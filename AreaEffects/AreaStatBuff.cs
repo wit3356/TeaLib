@@ -1,6 +1,6 @@
-// AreaStatBuff.cs - flat stat buff for every target inside an AndrakeArea.
+// AreaStatBuff.cs - flat stat buff for every target inside an EffectArea.
 //
-// Put it next to an AndrakeArea on the module. While a ship is inside, each entry in Modifiers is
+// Put it next to an EffectArea on the module. While a ship is inside, each entry in Modifiers is
 // put on it with Ship.AddStatModifier, exactly like a hull component's own Modifiers list
 // (stat name, flat literal, percent modifier). Removed with Ship.RemoveStatModifier on exit.
 //
@@ -17,12 +17,12 @@ using System.Collections.Generic;
 using Ships;
 using UnityEngine;
 
-namespace AndrakeAreaEffects
+namespace AreaEffects
 {
-    public class AreaStatBuff : AndrakeAreaEffect, IModifierSource
+    public class AreaStatBuff : AreaEffect, IModifierSource
     {
         [Tooltip("Name shown in stat tooltips as the source of the modifier. Localization token with English fallback.")]
-        public string BuffName = "$ANDRAKE_AREABUFF_NAME|Area buff|";
+        public string BuffName = "$AREAEFFECTS_AREABUFF_NAME|Area buff|";
 
         [Tooltip("Same fields as a hull component's Modifiers: stat name (e.g. hull-sigmult-radar), flat literal, percent (-1..1). One entry per stat.")]
         public StatModifier[] Modifiers = new StatModifier[0];

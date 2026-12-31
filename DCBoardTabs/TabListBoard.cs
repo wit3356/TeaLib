@@ -6,12 +6,14 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using Game.UI;
 using Game.Units;
 using Ships;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using Utility.Localization;
 
 namespace DCBoardTabs
 {
@@ -102,7 +104,11 @@ namespace DCBoardTabs
         // Biggest first (component size, times the tiles it fills), then by name so equal parts stand together.
         // OrderBy keeps the hull's order for parts that are equal. Parts built into the hull have no size: last, by name.
         private static IEnumerable<HullPart> BySize(IEnumerable<HullPart> parts) =>
-            parts.Where(part => part != null).OrderByDescending(Volume).ThenBy(part => part.ShortUIName, StringComparer.Ordinal);
+            parts.Where(part => part != null).OrderByDescending(Volume).ThenBy(SortName, StringComparer.Ordinal);
+
+        // The shown name with numbers padded, so "Thruster 2" comes before "Thruster 10".
+        private static string SortName(HullPart part) =>
+            Regex.Replace(part.ShortUIName.Localize() ?? "", "[0-9]+", number => number.Value.PadLeft(6, '0'));
 
         private static int Volume(HullPart part) =>
             part is HullComponent component

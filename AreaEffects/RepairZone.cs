@@ -1,7 +1,7 @@
-// RepairZone.cs - shipyard-style repair, as an effect on an AndrakeArea. No AGMLIB dependency.
+// RepairZone.cs - shipyard-style repair, as an effect on an EffectArea. No AGMLIB dependency.
 // References: Nebulous.dll, Mirror.dll, UnityEngine.CoreModule.dll
 //
-// Put it next to an AndrakeArea on the module (the area decides radius, targets and when it is on).
+// Put it next to an EffectArea on the module (the area decides radius, targets and when it is on).
 // Every target gets the same repair boost a campaign shipyard berth gives
 // (mirrors Campaign.Stations.StationDockingPoint):
 //   - BaseHull.SetDockedStationRepairStat(cap)          -> raises how far DC can repair a part
@@ -26,9 +26,9 @@ using Ships;
 using UnityEngine;
 using Utility;
 
-namespace AndrakeAreaEffects
+namespace AreaEffects
 {
-    public class RepairZone : AndrakeAreaEffect, IModifierSource
+    public class RepairZone : AreaEffect, IModifierSource
     {
         [Header("Repair (same meaning as a campaign station berth)")]
         [Range(0f, 1f)]
@@ -69,7 +69,7 @@ namespace AndrakeAreaEffects
         public bool VerboseLog = false;
 
         [Tooltip("Shown in stat tooltips as the source of the repair speed bonus. Localization token with English fallback.")]
-        public string ZoneName = "$ANDRAKE_REPAIRZONE_NAME|Repair gantry|";
+        public string ZoneName = "$AREAEFFECTS_REPAIRZONE_NAME|Repair gantry|";
 
         string IModifierSource.SourceName => ZoneName;
 
@@ -89,8 +89,12 @@ namespace AndrakeAreaEffects
             // Per-part HP at the last tick (-1 = destroyed), for supply charging.
             public readonly Dictionary<HullPart, float> PartHealth = new Dictionary<HullPart, float>();
             public float RestoreTimer;
-            public bool WaitingForRestoreSupply; // for logging only the change, not every tick
+            public bool Boosted;                 // repair cap and speed bonus are applied
+            public bool WaitingForRestoreSupply; // this zone can't pay for this ship's next restore
         }
+
+        // Server: false while the shipyard has no repair supply. Clients ignore supplies.
+        private bool _repairOn = true;
 
         private AreaStacking _rateMode; // fixed at Awake so removal always matches how it was applied
 
@@ -179,25 +183,21 @@ namespace AndrakeAreaEffects
 
         // ---------- effect hooks ----------
 
-        // Server: repair pauses (all targets released) while the shipyard has no repair supply.
-        // The area and its bubble stay on. Clients ignore supplies.
+        // Called first in every area tick. Repairs and restores are paid separately: without repair supply only the
+        // boost stops, ships stay in the zone and still get restores (and the other way round).
         protected override bool EffectActive()
         {
-            return !NetworkServer.active || HasSupplies();
+            _repairOn = !NetworkServer.active || HasSupplies();
+            return true;
         }
 
         protected override void OnTargetEnter(Ship ship)
         {
             Tracked tracked = new Tracked();
-            RepairCapSync.ServerClaim(ship, this, CapValue); // server only; clients get it by message
-            if (ComponentRepairRateBonus > 0f)
-            {
-                StrongestModifiers.Apply(ship, this, new StatModifier(RateStat, 0f, Mathf.Clamp01(ComponentRepairRateBonus)), _rateMode);
-            }
-            ForceDCUpdate(ship);
-            SnapshotHealth(ship, tracked);
             _tracked[ship] = tracked;
-            Log(ship, $"entered zone (cap {CapValue:F2})");
+            SetBoost(ship, tracked, _repairOn);
+            SnapshotHealth(ship, tracked);
+            Log(ship, "entered zone");
         }
 
         protected override void OnTargetTick(Ship ship, float elapsed)
@@ -211,38 +211,72 @@ namespace AndrakeAreaEffects
             {
                 return;
             }
-            // Re-claim every tick: picks up an Inspector change and puts the cap back after vanilla
-            // clears it on undock. Does nothing (and sends nothing) when the ship already has it.
-            RepairCapSync.ServerClaim(ship, this, CapValue);
-            if (IsPayer(ship))
+
+            // Charge before the boost can change: this is for HP gained since the last tick.
+            if (tracked.Boosted && IsRepairPayer(ship))
             {
                 Charge(ship, tracked);
-                RefillRestores(ship, tracked, elapsed);
             }
             else
             {
-                // Another zone covers this ship and does the charging and refilling;
-                // keep our baseline fresh in case we take over.
+                // Paused, or another zone charges for this ship: keep our baseline fresh in case we take over.
                 SnapshotHealth(ship, tracked);
+            }
+            SetBoost(ship, tracked, _repairOn);
+
+            if (SecondsPerRestore > 0f && IsRestorePayer(ship))
+            {
+                RefillRestores(ship, tracked, elapsed);
             }
         }
 
         protected override void OnTargetExit(Ship ship)
         {
-            if (_payer.TryGetValue(ship, out RepairZone payer) && payer == this)
+            if (_tracked.TryGetValue(ship, out Tracked tracked))
             {
-                _payer.Remove(ship);
+                SetBoost(ship, tracked, false);
+                _tracked.Remove(ship);
             }
-            _tracked.Remove(ship);
-            // Server: drop our claim; the best other zone's cap (if any) takes over in the same call.
-            RepairCapSync.ServerRelease(ship, this);
-            StrongestModifiers.Unapply(ship, this, RateStat, _rateMode);
-            if (ship == null)
+            StopPaying(_restorePayer, ship);
+            if (ship != null)
+            {
+                Log(ship, "left zone");
+            }
+        }
+
+        // Puts the repair cap and speed bonus on the ship or takes them off. The ship may be destroyed (Unity null).
+        private void SetBoost(Ship ship, Tracked tracked, bool on)
+        {
+            if (on)
+            {
+                // Every tick: picks up an Inspector change and puts the cap back after vanilla
+                // clears it on undock. Does nothing (and sends nothing) when the ship already has it.
+                RepairCapSync.ServerClaim(ship, this, CapValue); // server only; clients get it by message
+            }
+            if (tracked.Boosted == on)
             {
                 return;
             }
-            ForceDCUpdate(ship);
-            Log(ship, "left zone");
+            tracked.Boosted = on;
+            if (on)
+            {
+                if (ComponentRepairRateBonus > 0f)
+                {
+                    StrongestModifiers.Apply(ship, this, new StatModifier(RateStat, 0f, Mathf.Clamp01(ComponentRepairRateBonus)), _rateMode);
+                }
+            }
+            else
+            {
+                StopPaying(_repairPayer, ship);
+                // Server: drop our claim; the best other zone's cap (if any) takes over in the same call.
+                RepairCapSync.ServerRelease(ship, this);
+                StrongestModifiers.Unapply(ship, this, RateStat, _rateMode);
+            }
+            if (ship != null)
+            {
+                ForceDCUpdate(ship);
+                Log(ship, on ? $"repair boost on (cap {CapValue:F2})" : "repair boost off");
+            }
         }
 
         // ---------- repair cap ----------
@@ -261,44 +295,75 @@ namespace AndrakeAreaEffects
 
         // ---------- one payer per ship ----------
 
-        // With overlapping zones only one zone per target ship charges supplies and refills restores,
-        // so the ship isn't billed or refilled twice. A zone that costs supplies takes over from a free
-        // one, so mixing a free and a paid zone can't make repair free by accident.
-        private static readonly Dictionary<Ship, RepairZone> _payer = new Dictionary<Ship, RepairZone>();
+        // With overlapping zones only one zone per target ship charges for repairs and only one refills restores,
+        // so the ship isn't billed or refilled twice. They can be two different zones. A zone that costs supplies
+        // takes over from a free one, so mixing a free and a paid zone can't make repair free by accident.
+        // A zone that has run out of the supply in question lets another one take over.
+        private static readonly Dictionary<Ship, RepairZone> _repairPayer = new Dictionary<Ship, RepairZone>();
+        private static readonly Dictionary<Ship, RepairZone> _restorePayer = new Dictionary<Ship, RepairZone>();
 
-        private bool IsPayer(Ship ship)
+        private bool IsRepairPayer(Ship ship)
         {
-            if (_payer.TryGetValue(ship, out RepairZone other)
-                && other != null && other != this
-                && other.isActiveAndEnabled && other.IsApplied(ship)
-                && (other.ChargesAnything || !ChargesAnything))
+            if (OtherPayer(_repairPayer, ship, out RepairZone other, out Tracked theirs)
+                && theirs.Boosted && (other.UsesSupplies || !UsesSupplies))
             {
                 return false;
             }
-            if (_payer.Count > 0)
+            return StartPaying(_repairPayer, ship);
+        }
+
+        private bool IsRestorePayer(Ship ship)
+        {
+            if (OtherPayer(_restorePayer, ship, out RepairZone other, out Tracked theirs)
+                && other.SecondsPerRestore > 0f && !theirs.WaitingForRestoreSupply
+                && (other.RestoreCost > 0 || RestoreCost <= 0))
             {
-                PurgeDeadPayers();
+                return false;
             }
-            _payer[ship] = this;
+            return StartPaying(_restorePayer, ship);
+        }
+
+        // True if a different zone that still covers the ship is the current payer.
+        private bool OtherPayer(Dictionary<Ship, RepairZone> payers, Ship ship, out RepairZone other, out Tracked theirs)
+        {
+            theirs = null!;
+            return payers.TryGetValue(ship, out other)
+                && other != null && other != this
+                && other.isActiveAndEnabled && other.IsApplied(ship)
+                && other._tracked.TryGetValue(ship, out theirs);
+        }
+
+        private bool StartPaying(Dictionary<Ship, RepairZone> payers, Ship ship)
+        {
+            PurgeDeadPayers(payers);
+            payers[ship] = this;
             return true;
+        }
+
+        private void StopPaying(Dictionary<Ship, RepairZone> payers, Ship ship)
+        {
+            if (payers.TryGetValue(ship, out RepairZone payer) && payer == this)
+            {
+                payers.Remove(ship);
+            }
         }
 
         private static readonly List<Ship> _deadPayers = new List<Ship>();
 
         // Entries of destroyed ships or zones (e.g. from the last match) are dropped.
-        private static void PurgeDeadPayers()
+        private static void PurgeDeadPayers(Dictionary<Ship, RepairZone> payers)
         {
             _deadPayers.Clear();
-            foreach (KeyValuePair<Ship, RepairZone> kv in _payer)
+            foreach (KeyValuePair<Ship, RepairZone> kv in payers)
             {
                 if (kv.Key == null || kv.Value == null)
                 {
-                    _deadPayers.Add(kv.Key);
+                    _deadPayers.Add(kv.Key!);
                 }
             }
             foreach (Ship ship in _deadPayers)
             {
-                _payer.Remove(ship);
+                payers.Remove(ship);
             }
         }
 
@@ -306,10 +371,6 @@ namespace AndrakeAreaEffects
 
         private void RefillRestores(Ship ship, Tracked tracked, float elapsed)
         {
-            if (SecondsPerRestore <= 0f)
-            {
-                return;
-            }
             tracked.RestoreTimer = Mathf.Min(tracked.RestoreTimer + elapsed, SecondsPerRestore);
             if (tracked.RestoreTimer < SecondsPerRestore)
             {
@@ -353,12 +414,13 @@ namespace AndrakeAreaEffects
             if (best == null && toRebuild == null)
             {
                 tracked.RestoreTimer = 0f; // lockers full: don't bank time; after a restore is used, wait a full interval
+                tracked.WaitingForRestoreSupply = false;
                 return;
             }
 
             // Pay first if restores cost supplies. Can't pay -> keep the timer full and retry next tick.
             HashSet<string> keys = RestoreKeys;
-            int cost = keys.Count > 0 ? Mathf.Max(0, SupplyPerRestore) : 0;
+            int cost = RestoreCost;
             IMagazine? source = null;
             if (cost > 0)
             {
@@ -423,8 +485,8 @@ namespace AndrakeAreaEffects
         // Ammo that pays for restores: its own list if set, otherwise the repair supplies.
         private HashSet<string> RestoreKeys => _restoreKeys.Count > 0 ? _restoreKeys : _supplyKeys;
 
-        // True if this zone charges anything at all (used to pick which overlapping zone pays).
-        private bool ChargesAnything => UsesSupplies || (_restoreKeys.Count > 0 && SupplyPerRestore > 0);
+        // Supply units per restore; 0 = free.
+        private int RestoreCost => RestoreKeys.Count > 0 ? Mathf.Max(0, SupplyPerRestore) : 0;
 
         private static bool IsInKeys(HashSet<string> keys, IMunition ammo)
         {

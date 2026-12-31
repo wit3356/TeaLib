@@ -9,7 +9,7 @@
 // Each effect can opt out with AreaStacking.VanillaStacking: it is then added straight to the ship
 // and stacks with everything (vanilla penalty), and does not take part in the strongest-only choice.
 //
-// Strongest = largest |percent modifier|, then largest |flat literal|. Runs on every peer, like the
+// Strongest = largest |percent modifier|, then largest |flat literal|, then the positive one. Runs on every peer, like the
 // effects that call it; each peer's state is built from the same inputs.
 
 #nullable enable
@@ -18,7 +18,7 @@ using System.Collections.Generic;
 using Ships;
 using UnityEngine;
 
-namespace AndrakeAreaEffects
+namespace AreaEffects
 {
     /// <summary>How an area effect's modifiers combine with other area effects on the same stat.</summary>
     public enum AreaStacking
@@ -150,7 +150,13 @@ namespace AndrakeAreaEffects
             {
                 return am > bm;
             }
-            return System.Math.Abs(a.Literal) > System.Math.Abs(b.Literal);
+            float al = System.Math.Abs(a.Literal), bl = System.Math.Abs(b.Literal);
+            if (al != bl)
+            {
+                return al > bl;
+            }
+            // Same size: the positive one, so the server and every client choose the same whatever order the sources came in.
+            return a.Modifier != b.Modifier ? a.Modifier > b.Modifier : a.Literal > b.Literal;
         }
 
         private static bool SameValues(StatModifier a, StatModifier b)
@@ -166,7 +172,7 @@ namespace AndrakeAreaEffects
             {
                 if (ship == null)
                 {
-                    _dead.Add(ship);
+                    _dead.Add(ship!);
                 }
             }
             foreach (Ship ship in _dead)

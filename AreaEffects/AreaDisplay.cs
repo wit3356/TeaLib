@@ -1,4 +1,4 @@
-// AreaDisplay.cs - draws an AndrakeArea on the map like a jamming bubble.
+// AreaDisplay.cs - draws an EffectArea on the map like a jamming bubble.
 // Client-only and purely visual: it is NOT an ActiveEWarEffect, so sensors, EWar,
 // home-on-jam seekers etc. never see it. Nothing is networked; each player's machine
 // builds its own copy from values it already knows. Does nothing on a dedicated server.
@@ -8,7 +8,7 @@
 //   _areaRenderer.material.SetFloat("_MaxLength", range);
 //   shown only if owner IsOnLocalPlayerTeam or local player IsSpectator.
 //
-// Put it next to AndrakeArea (same GameObject). References: Nebulous.dll, Mirror.dll,
+// Put it next to EffectArea (same GameObject). References: Nebulous.dll, Mirror.dll,
 // UnityEngine.CoreModule.dll
 
 #nullable enable
@@ -23,16 +23,20 @@ using UnityEngine;
 using Utility;
 using Object = UnityEngine.Object;
 
-namespace AndrakeAreaEffects
+namespace AreaEffects
 {
     public class AreaDisplay : MonoBehaviour
     {
-        public AndrakeArea? Area;
+        public EffectArea? Area;
 
         [Tooltip("Bubble colour (the jamming shader's EffectColor). Can be changed while the game runs.")]
         public Color AreaColor = new Color(0.25f, 1f, 0.35f, 1f);
 
-        [Tooltip("Same rule as jamming areas: only the owner's team and spectators see it.")]
+        [Range(0f, 1f)]
+        [Tooltip("How strong the bubble looks. 1 = the same as real jamming, 0.5 = half, 0 = invisible. Real jamming is not changed. Can be changed while the game runs.")]
+        public float Opacity = 0.4f;
+
+        [Tooltip("On: same rule as jamming areas, only the owner's team and spectators see it. Off: enemies see it too, while they can see the ship.")]
         public bool HideFromEnemies = true;
 
         [Tooltip("Which jammer prefab to borrow the bubble look from. CommsJamming is what AGMLIB uses.")]
@@ -40,6 +44,7 @@ namespace AndrakeAreaEffects
 
         private const string JammingShaderName = "Shader Graphs/Jamming_Area";
         private static readonly int ColorId = Shader.PropertyToID("Color_67F96457"); // "EffectColor"
+        private static readonly int AlphaId = Shader.PropertyToID("Vector1_752149B0"); // "Alpha", 0.4 in the game's jamming materials
         private static readonly int MaxLengthId = Shader.PropertyToID("_MaxLength");
 
         private GameObject? _display;
@@ -47,29 +52,30 @@ namespace AndrakeAreaEffects
         private MaterialPropertyBlock? _block;
         private float _appliedRadius = -1f;
         private Color _appliedColor;
+        private float _appliedOpacity;
         private bool _failed;
 
         private void Start()
         {
-            if ((Object)(object)Area == (Object)null)
+            if (Area == null)
             {
-                Area = GetComponent<AndrakeArea>();
+                Area = GetComponent<EffectArea>();
             }
         }
 
         private void LateUpdate()
         {
-            if (!NetworkClient.active || _failed || (Object)(object)Area == (Object)null)
+            if (!NetworkClient.active || _failed || Area == null)
             {
                 return;
             }
 
-            bool show = Area.IsActive && VisibleToLocalPlayer();
-            if (show && (Object)(object)_display == (Object)null)
+            bool show = Area.IsActive && Area.HasContent && VisibleToLocalPlayer();
+            if (show && _display == null)
             {
                 Build();
             }
-            if ((Object)(object)_display == (Object)null)
+            if (_display == null)
             {
                 return;
             }
@@ -88,19 +94,20 @@ namespace AndrakeAreaEffects
             _display.transform.SetPositionAndRotation(zt.position, zt.rotation);
 
             float radius = Area.Radius;
-            if (radius != _appliedRadius || AreaColor != _appliedColor)
+            if (radius != _appliedRadius || AreaColor != _appliedColor || Opacity != _appliedOpacity)
             {
                 // Vanilla: sphere mesh is 1 unit across, scaled to range * 2.
                 _display.transform.localScale = new Vector3(radius, radius, radius) * 2f;
                 ApplyMaterialProps(radius);
                 _appliedRadius = radius;
                 _appliedColor = AreaColor;
+                _appliedOpacity = Opacity;
             }
         }
 
         private void OnDisable()
         {
-            if ((Object)(object)_display != (Object)null)
+            if (_display != null)
             {
                 _display.SetActive(false);
             }
@@ -108,7 +115,7 @@ namespace AndrakeAreaEffects
 
         private void OnDestroy()
         {
-            if ((Object)(object)_display != (Object)null)
+            if (_display != null)
             {
                 Destroy(_display);
             }
@@ -118,12 +125,14 @@ namespace AndrakeAreaEffects
 
         private bool VisibleToLocalPlayer()
         {
+            ShipController? owner = Area!.OwnController;
             if (!HideFromEnemies)
             {
-                return true;
+                // Enemies see it only while they see the ship: in the fog of war the bubble would give its position away.
+                // IsVisible is always true for the own team and for spectators.
+                return owner == null || owner.IsVisible;
             }
-            ShipController? owner = Area!.OwnController;
-            if ((Object)(object)owner == (Object)null || owner.OwnedBy == null)
+            if (owner == null || owner.OwnedBy == null)
             {
                 return false;
             }
@@ -132,7 +141,7 @@ namespace AndrakeAreaEffects
                 return true;
             }
             SkirmishGameManager gm = SkirmishGameManager.Instance;
-            return (Object)(object)gm != (Object)null && gm.LocalPlayer != null && gm.LocalPlayer.IsSpectator;
+            return gm != null && gm.LocalPlayer != null && gm.LocalPlayer.IsSpectator;
         }
 
         // ---------- building the visual ----------
@@ -141,7 +150,7 @@ namespace AndrakeAreaEffects
         {
             _block = new MaterialPropertyBlock();
             _display = BuildFromEwarPrefab() ?? BuildFallbackSphere();
-            if ((Object)(object)_display == (Object)null)
+            if (_display == null)
             {
                 Debug.LogWarning("[AreaDisplay] Could not find the jamming area look; zone will not be drawn.");
                 _failed = true;
@@ -152,13 +161,19 @@ namespace AndrakeAreaEffects
 
         private void ApplyMaterialProps(float radius)
         {
-            if ((Object)(object)_renderer == (Object)null || _block == null)
+            if (_renderer == null || _block == null)
             {
                 return;
             }
             _renderer.GetPropertyBlock(_block);
             _block.SetColor(ColorId, AreaColor);
             _block.SetFloat(MaxLengthId, radius);
+            // Only in this renderer's property block: the material itself is shared with the real jamming areas.
+            Material material = _renderer.sharedMaterial;
+            if (material != null && material.HasProperty(AlphaId))
+            {
+                _block.SetFloat(AlphaId, material.GetFloat(AlphaId) * Mathf.Clamp01(Opacity));
+            }
             _renderer.SetPropertyBlock(_block);
         }
 
@@ -167,17 +182,17 @@ namespace AndrakeAreaEffects
         private GameObject? BuildFromEwarPrefab()
         {
             EWarPrefabCollection collection = SingletonMonobehaviour<EWarPrefabCollection>.Instance;
-            if ((Object)(object)collection == (Object)null)
+            if (collection == null)
             {
                 return null;
             }
             Component prefab = collection.GetPrefab(BorrowFrom);
-            if ((Object)(object)prefab == (Object)null)
+            if (prefab == null)
             {
                 return null;
             }
             ActiveEWarEffect effect = prefab.GetComponentInChildren<ActiveEWarEffect>(true);
-            if ((Object)(object)effect == (Object)null)
+            if (effect == null)
             {
                 return null;
             }
@@ -185,13 +200,13 @@ namespace AndrakeAreaEffects
             Mesh? sphere = GetPrivateField<Mesh>(effect, "_omnidirectionalSphereMesh");
             MeshFilter? areaFilter = GetPrivateField<MeshFilter>(effect, "_areaDisplay");
             Renderer? areaRenderer = GetPrivateField<Renderer>(effect, "_areaRenderer");
-            if ((Object)(object)areaRenderer == (Object)null && (Object)(object)areaFilter != (Object)null)
+            if (areaRenderer == null && areaFilter != null)
             {
                 areaRenderer = areaFilter.GetComponent<Renderer>();
             }
-            if ((Object)(object)sphere == (Object)null || (Object)(object)areaRenderer == (Object)null)
+            if (sphere == null || areaRenderer == null)
             {
-                Debug.LogWarning($"[AreaDisplay] EWar prefab fields not found (mesh={(Object)(object)sphere != (Object)null}, renderer={(Object)(object)areaRenderer != (Object)null}); using fallback.");
+                Debug.LogWarning($"[AreaDisplay] EWar prefab fields not found (mesh={sphere != null}, renderer={areaRenderer != null}); using fallback.");
                 return null;
             }
 
@@ -210,7 +225,7 @@ namespace AndrakeAreaEffects
         private GameObject? BuildFallbackSphere()
         {
             Shader shader = Shader.Find(JammingShaderName);
-            if ((Object)(object)shader == (Object)null)
+            if (shader == null)
             {
                 return null;
             }

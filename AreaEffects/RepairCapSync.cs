@@ -37,9 +37,9 @@ using Mirror;
 using Ships;
 using UnityEngine;
 
-namespace AndrakeAreaEffects
+namespace AreaEffects
 {
-    public struct AndrakeRepairCapMessage : NetworkMessage
+    public struct RepairCapMessage : NetworkMessage
     {
         public uint ShipNetId;
         public float Cap; // 0 = remove our cap
@@ -53,14 +53,14 @@ namespace AndrakeAreaEffects
 
         internal static void InstallSerializers()
         {
-            Writer<AndrakeRepairCapMessage>.write = (writer, msg) =>
+            Writer<RepairCapMessage>.write = (writer, msg) =>
             {
                 writer.WriteUInt(msg.ShipNetId);
                 writer.WriteFloat(msg.Cap);
             };
-            Reader<AndrakeRepairCapMessage>.read = reader =>
+            Reader<RepairCapMessage>.read = reader =>
             {
-                AndrakeRepairCapMessage msg;
+                RepairCapMessage msg;
                 msg.ShipNetId = reader.ReadUInt();
                 msg.Cap = reader.ReadFloat();
                 return msg;
@@ -71,7 +71,17 @@ namespace AndrakeAreaEffects
         // clients as a fallback. ReplaceHandler is safe to call repeatedly.
         internal static void RegisterClientHandler()
         {
-            NetworkClient.ReplaceHandler<AndrakeRepairCapMessage>(OnClientMessage);
+            // requireAuthentication = false: SendToAll also reaches a client that is still logging in, and Mirror
+            // disconnects a client that gets an authenticated-only message before its login is done
+            // (MessagePacking.WrapHandler). The message is harmless: it only sets a repair cap on this client.
+            NetworkClient.ReplaceHandler<RepairCapMessage>(OnClientMessage, false);
+        }
+
+        /// <summary>Client: a new connection starts. Net ids start over with a new server, so a cap still waiting for a
+        /// ship of the last match must not land on a ship of this one.</summary>
+        internal static void ClientResetPending()
+        {
+            _pending.Clear();
         }
 
         // One stat object per cap value, shared by every ship (vanilla shares one per station berth the same way).
@@ -209,7 +219,7 @@ namespace AndrakeAreaEffects
         {
             if (NetworkServer.active)
             {
-                NetworkServer.SendToAll(new AndrakeRepairCapMessage { ShipNetId = controller.netId, Cap = cap }, Channels.Reliable);
+                NetworkServer.SendToAll(new RepairCapMessage { ShipNetId = controller.netId, Cap = cap }, Channels.Reliable);
             }
         }
 
@@ -237,7 +247,7 @@ namespace AndrakeAreaEffects
 
         internal static int PendingCount => _pending.Count;
 
-        private static void OnClientMessage(AndrakeRepairCapMessage msg)
+        private static void OnClientMessage(RepairCapMessage msg)
         {
             if (NetworkServer.active)
             {

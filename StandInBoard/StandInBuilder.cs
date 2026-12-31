@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using Game.UI;
 using Ships;
 using TMPro;
@@ -58,6 +59,7 @@ namespace StandInBoard
             StandInLayout.List(parts.GroupSizes, out int columns, out int rows, out StandInLayout.Cell[] headers, out List<StandInLayout.Cell> cells);
 
             TMP_FontAsset font = FindFont(board);
+            StandInTitles titles = board.gameObject.AddComponent<StandInTitles>();    // one text size for all titles
             for (int g = 0; g < _groups.Length; g++)
             {
                 if (parts.GroupSizes[g] == 0) continue;
@@ -66,13 +68,11 @@ namespace StandInBoard
                 if (font != null) text.font = font;
                 text.color = GameColors.ColorName.Orange.GetColor();
                 text.enableWordWrapping = false;
-                text.enableAutoSizing = true;
-                text.fontSizeMin = 8f;
-                text.fontSizeMax = 18f;
                 text.fontStyle = FontStyles.Bold;
                 text.alignment = TextAlignmentOptions.BottomLeft;
                 text.raycastTarget = false;
                 text.text = $"{_titles[g].Localize()} ({parts.GroupSizes[g]})";
+                titles.Add(text);
             }
 
             for (int i = 0; i < parts.Ordered.Count; i++)
@@ -141,8 +141,12 @@ namespace StandInBoard
 
         // Biggest first (component size, times the tiles it fills), then by name so equal parts stand together.
         // OrderBy keeps the hull's order for parts that are equal. Parts built into the hull have no size: last, by name.
-        private static IEnumerable<HullPart> BySize(IEnumerable<HullPart> parts) =>
-            parts.Where(part => part != null).OrderByDescending(Volume).ThenBy(part => part.ShortUIName, StringComparer.Ordinal);
+        public static IEnumerable<HullPart> BySize(IEnumerable<HullPart> parts) =>
+            parts.Where(part => part != null).OrderByDescending(Volume).ThenBy(SortName, StringComparer.Ordinal);
+
+        // The shown name with numbers padded, so "Thruster 2" comes before "Thruster 10".
+        private static string SortName(HullPart part) =>
+            Regex.Replace(part.ShortUIName.Localize() ?? "", "[0-9]+", number => number.Value.PadLeft(6, '0'));
 
         private static int Volume(HullPart part) =>
             part is HullComponent component

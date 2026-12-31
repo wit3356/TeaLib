@@ -57,6 +57,10 @@ namespace StandInBoard
             }
 
             SceneManager.sceneLoaded += (scene, mode) => FillEmptySlots();
+            if (StandInTabs.FieldsFound && TabListBoard.FieldsFound && BoardSearch.FieldsFound)
+                SceneManager.sceneLoaded += (scene, mode) => AttachTabs(scene);
+            else
+                Debug.LogError($"{LogTag} A vanilla field needed for the tabs was not found (game update?). Stand-in boards work, without tabs and search.");
             Debug.Log($"{LogTag} Loaded: {name.Name} {name.Version}");
         }
 
@@ -81,6 +85,20 @@ namespace StandInBoard
             catch (Exception e)
             {
                 Debug.LogError($"{LogTag} Filling empty board slots failed: {e}");
+            }
+        }
+
+        private static void AttachTabs(Scene scene)
+        {
+            try
+            {
+                foreach (GameObject root in scene.GetRootGameObjects())
+                    foreach (DamageControlBoardResources window in root.GetComponentsInChildren<DamageControlBoardResources>(true))
+                        StandInTabs.Attach(window);
+            }
+            catch (Exception e)
+            {
+                Debug.LogError($"{LogTag} Adding tabs failed: {e}");
             }
         }
 

@@ -11,6 +11,7 @@ using Networking;
 using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
+using Utility.Localization;
 using UI;
 
 namespace MultiLock.Client
@@ -456,7 +457,7 @@ namespace MultiLock.Client
                 sb.Append("<color=#").Append(TextColor).Append(a).Append('>').Append(Escape(l.After)).Append("</color>");
 
                 if (old)
-                    sb.Append("<color=#").Append(AgeColor).Append(a).Append("> (").Append(FormatAge(now - l.Time)).Append(" ago)</color>");
+                    sb.Append("<color=#").Append(AgeColor).Append(a).Append("> (").Append(FormatAge(now - l.Time)).Append(")</color>");
             }
             return sb.ToString();
         }
@@ -464,10 +465,10 @@ namespace MultiLock.Client
         private static string FormatAge(float seconds)
         {
             if (seconds < 60f)
-                return ((int)seconds) + "s";
+                return "$MULTILOCK_AGO_SECONDS|{n}s ago|".Localize(("n", (int)seconds));
             if (seconds < 3600f)
-                return ((int)(seconds / 60f)) + "m";
-            return ((int)(seconds / 3600f)) + "h";
+                return "$MULTILOCK_AGO_MINUTES|{n}m ago|".Localize(("n", (int)(seconds / 60f)));
+            return "$MULTILOCK_AGO_HOURS|{n}h ago|".Localize(("n", (int)(seconds / 3600f)));
         }
 
         /// <summary>1 while new or recently hovered, then fades out over FadeTime.</summary>

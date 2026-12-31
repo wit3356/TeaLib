@@ -873,6 +873,12 @@ namespace AndrakePD
             public float AimErr;     // angle barrel forward vs lead point, degrees (-1 = unknown)
         }
 
+        // The shot being fired right now: set only while vanilla OnTarget runs, null otherwise.
+        // Lasers hit and call ReportHit INSIDE OnTarget, before the postfix has recorded the shot,
+        // so the hit patch needs the target from here (shells report later, when these are null).
+        internal static DiscreteWeaponComponent FiringWeapon;
+        internal static ISensorTrackable FiringTarget;
+
         /// Debug only. Approximate: the turret's own parallax correction is not included.
         private static void CaptureDebug(DiscreteWeaponComponent w, ITrack track, ref ShotState s)
         {
@@ -921,6 +927,8 @@ namespace AndrakePD
                 __state.Flight = PDNoOverkillCore.EstimateFlightTime(__instance, track);
                 if (track != null && PDNoOverkillDebug.Enabled) CaptureDebug(__instance, track, ref __state); // after Flight: it re-runs the lead
                 __state.Mag = PDNoOverkillCore.R_MagazineFired(__instance); // set last: marks state valid
+                FiringTarget = track != null ? track.Trackable : null;
+                FiringWeapon = __instance;
             }
             catch (Exception e) { __state.Mag = -1; PDNoOverkillLog.Error(e); }
             return true;
@@ -928,6 +936,8 @@ namespace AndrakePD
 
         private static void Postfix(DiscreteWeaponComponent __instance, ShotState __state)
         {
+            FiringWeapon = null;
+            FiringTarget = null;
             if (__state.Mag < 0 || __state.Track == null) return;
             try
             {
@@ -1016,9 +1026,14 @@ namespace AndrakePD
                 if (!NetworkServer.active || !PDNoOverkillCore.Ok) return;
                 if (PDNoOverkillCore.GetMarker(__instance) == null) return;
 
-                if (destroyed && result != Game.HitResult.None &&
-                    PDNoOverkillCore.LastShot.TryGetValue(__instance, out PDNoOverkillCore.ShotRecord rec))
-                    PDNoOverkillCore.MarkKilled(rec.LastTarget);
+                if (destroyed && result != Game.HitResult.None)
+                {
+                    // Reported during OnTarget (laser): the shot being fired. Later (shell): the last recorded shot.
+                    if (ReferenceEquals(PDNoOverkillShotTrackerPatch.FiringWeapon, __instance))
+                        PDNoOverkillCore.MarkKilled(PDNoOverkillShotTrackerPatch.FiringTarget);
+                    else if (PDNoOverkillCore.LastShot.TryGetValue(__instance, out PDNoOverkillCore.ShotRecord rec))
+                        PDNoOverkillCore.MarkKilled(rec.LastTarget);
+                }
 
                 if (PDNoOverkillDebug.Enabled) PDNoOverkillDebug.Hit(__instance, result, damage, destroyed);
             }

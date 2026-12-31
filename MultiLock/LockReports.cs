@@ -8,6 +8,7 @@ using Game.Units;
 using MultiLock.Server;
 using Networking;
 using UnityEngine;
+using Utility.Localization;
 
 namespace MultiLock.Client
 {
@@ -32,6 +33,11 @@ namespace MultiLock.Client
     {
         private const float CheckInterval = 0.5f;
         private const float FindChatInterval = 2f;
+
+        // {track} = the clickable track number; a translation may put it anywhere in the sentence.
+        private const string UnableText = "$MULTILOCK_REPORT_UNABLE|Unable to lock Track {track} - possible jamming.|";
+        private const string AchievedText = "$MULTILOCK_REPORT_ACHIEVED|Lock on Track {track} achieved.|";
+        private const string TrackSplit = "\u0001"; // stands in for the number while the text is split around it
 
         private sealed class ShipState
         {
@@ -96,14 +102,14 @@ namespace MultiLock.Client
                 if (lockState == LockObserver.State.CantLock)
                 {
                     if (state.ReportedUnable.Add(key))
-                        Post(chat, ship, "Unable to lock Track ", task.TargetID, " - possible jamming.");
+                        Post(chat, ship, UnableText, task.TargetID);
                 }
                 else if (lockState == LockObserver.State.Held)
                 {
                     bool afterUnable = state.ReportedUnable.Remove(key);
                     bool first = state.Achieved.Add(key);
                     if (afterUnable || (first && Settings.ReportAllLocks))
-                        Post(chat, ship, "Lock on Track ", task.TargetID, " achieved.");
+                        Post(chat, ship, AchievedText, task.TargetID);
                 }
             }
 
@@ -117,8 +123,12 @@ namespace MultiLock.Client
             }
         }
 
-        private static void Post(ChatService chat, ShipController ship, string before, TrackIdentifier id, string after)
+        private static void Post(ChatService chat, ShipController ship, string token, TrackIdentifier id)
         {
+            string text = token.Localize(("track", TrackSplit));
+            int split = text.IndexOf(TrackSplit, StringComparison.Ordinal);
+            string before = split >= 0 ? text.Substring(0, split) : text + " "; // no {track} in a translation: number at the end
+            string after = split >= 0 ? text.Substring(split + TrackSplit.Length) : "";
             string shipName = ship.ShipName;
             ushort track = id.ID;
             MLLog.Verbose($"Report: {shipName}: {before}{track}{after}");

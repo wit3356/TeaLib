@@ -54,8 +54,8 @@ namespace LegacyJammers
                      "other types react to missiles whose seekers use this type (or its passive equivalent).")]
             public SignatureType SigType = SignatureType.Comms;
             public bool Enabled = true;
-            [Tooltip("Fire when a matching missile is within this distance (game units, 300 = 3 km)...")]
-            public float Range = 300f;
+            [Tooltip("Fire when a matching missile is within this distance (game units, 400 = 4 km)...")]
+            public float Range = 400f;
             [Tooltip("...or when its estimated time to impact is at most this many seconds (0 = off).")]
             public float TimeToGo = 20f;
             [Tooltip("How many decoys of this type from this ship may be active at once.")]
@@ -110,6 +110,8 @@ namespace LegacyJammers
                  "radar jamming decoy (Witch) instead of luring it with chaff (SAH chaff only works if it happens to be lit from " +
                  "the missile's side). If no radar jamming decoy is available, chaff is used as before. On by default.")]
         [SerializeField] private bool _jamSahWithCmd = true;
+        // The game does not load lists of a mod's own classes (the DLL is loaded at runtime), so in game
+        // these script defaults are used, not the values typed on the prefab. Change them here.
         [SerializeField] private DecoyRule[] _decoyRules =
         {
             new DecoyRule { SigType = SignatureType.Comms },

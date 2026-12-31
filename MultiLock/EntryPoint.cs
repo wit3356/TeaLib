@@ -12,7 +12,7 @@ namespace MultiLock
         public const string HarmonyId = "andrake.multilock";
 
         /// <summary>Changes with every delivered code update, so the log shows which build is running.</summary>
-        public const string BuildTag = "2026-12-27a";
+        public const string BuildTag = "2026-12-31a";
         private static bool _loaded;
 
         public void PreLoad()
